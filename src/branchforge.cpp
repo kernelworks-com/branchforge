@@ -8,6 +8,7 @@
 #include <new>
 #include <stdexcept>
 #include <string_view>
+#include <unordered_set>
 
 namespace branchforge {
 
@@ -29,10 +30,153 @@ Error make_error(ErrorCode code, std::string message) {
 
 }  // namespace
 
+namespace detail {
+
+// Raised when an allocation would exceed Config::max_live_state_bytes.
+class BudgetExhausted : public std::exception {
+ public:
+  const char* what() const noexcept override {
+    return "memory budget exceeded";
+  }
+};
+
+enum class BlockKind { AttentionPage, RecurrentBuffer };
+enum class CopyKind { Fork, Keep, Mutation };
+
+class StorageLedger;
+
+// Base of every accounted physical allocation. Blocks are always owned through
+// std::shared_ptr; the owner count is the number of snapshot states, branch
+// states, and in-progress operations that reference the block.
+class StorageBlock : public std::enable_shared_from_this<StorageBlock> {
+ public:
+  StorageBlock(StorageLedger& ledger, BlockKind kind, std::uint64_t bytes);
+  ~StorageBlock();
+  StorageBlock(const StorageBlock&) = delete;
+  StorageBlock& operator=(const StorageBlock&) = delete;
+
+  [[nodiscard]] BlockKind kind() const noexcept { return kind_; }
+  [[nodiscard]] std::uint64_t bytes() const noexcept { return bytes_; }
+  [[nodiscard]] long owners() const noexcept {
+    return weak_from_this().use_count();
+  }
+
+ private:
+  StorageLedger& ledger_;
+  BlockKind kind_;
+  std::uint64_t bytes_;
+};
+
+class StorageLedger {
+ public:
+  explicit StorageLedger(std::uint64_t budget) : budget_(budget) {}
+
+  void acquire(const StorageBlock* block, BlockKind kind, std::uint64_t bytes) {
+    std::lock_guard lock(mutex_);
+    const std::uint64_t live =
+        totals_.live_attention_bytes + totals_.live_recurrent_bytes;
+    if (budget_ != 0 && (bytes > budget_ || live > budget_ - bytes)) {
+      throw BudgetExhausted();
+    }
+    live_.insert(block);
+    ++totals_.allocations;
+    if (kind == BlockKind::AttentionPage) {
+      ++totals_.live_attention_pages;
+      totals_.live_attention_bytes += bytes;
+    } else {
+      ++totals_.live_recurrent_buffers;
+      totals_.live_recurrent_bytes += bytes;
+    }
+  }
+
+  void release(const StorageBlock* block,
+               BlockKind kind,
+               std::uint64_t bytes) noexcept {
+    std::lock_guard lock(mutex_);
+    if (live_.erase(block) == 0) {
+      return;
+    }
+    ++totals_.frees;
+    if (kind == BlockKind::AttentionPage) {
+      --totals_.live_attention_pages;
+      totals_.live_attention_bytes -= bytes;
+    } else {
+      --totals_.live_recurrent_buffers;
+      totals_.live_recurrent_bytes -= bytes;
+    }
+  }
+
+  void record_copy(CopyKind kind, std::uint64_t bytes) noexcept {
+    std::lock_guard lock(mutex_);
+    switch (kind) {
+      case CopyKind::Fork:
+        totals_.fork_copied_bytes += bytes;
+        break;
+      case CopyKind::Keep:
+        totals_.keep_copied_bytes += bytes;
+        break;
+      case CopyKind::Mutation:
+        totals_.mutation_copied_bytes += bytes;
+        break;
+    }
+  }
+
+  [[nodiscard]] MemoryStats stats() const {
+    std::lock_guard lock(mutex_);
+    MemoryStats result = totals_;
+    result.shared_bytes = 0;
+    for (const StorageBlock* block : live_) {
+      if (block->owners() > 1) {
+        result.shared_bytes += block->bytes();
+      }
+    }
+    return result;
+  }
+
+ private:
+  mutable std::mutex mutex_;
+  std::uint64_t budget_;
+  MemoryStats totals_;
+  std::unordered_set<const StorageBlock*> live_;
+};
+
+StorageBlock::StorageBlock(StorageLedger& ledger,
+                           BlockKind kind,
+                           std::uint64_t bytes)
+    : ledger_(ledger), kind_(kind), bytes_(bytes) {
+  ledger_.acquire(this, kind_, bytes_);
+}
+
+StorageBlock::~StorageBlock() { ledger_.release(this, kind_, bytes_); }
+
+// A fixed-capacity page of attention history. Slots below an owner's position
+// are immutable once written; only an owner holding the page exclusively may
+// write slots at or beyond its own position.
+struct TokenPage final : StorageBlock {
+  TokenPage(StorageLedger& ledger, std::size_t capacity)
+      : StorageBlock(ledger, BlockKind::AttentionPage,
+                     static_cast<std::uint64_t>(capacity) * sizeof(TokenId)),
+        tokens(capacity, 0) {}
+  std::vector<TokenId> tokens;
+};
+
+struct RecurrentBuffer final : StorageBlock {
+  RecurrentBuffer(StorageLedger& ledger, std::span<const std::int64_t> initial)
+      : StorageBlock(ledger, BlockKind::RecurrentBuffer,
+                     static_cast<std::uint64_t>(initial.size()) *
+                         sizeof(std::int64_t)),
+        values(initial.begin(), initial.end()) {}
+  std::vector<std::int64_t> values;
+};
+
+}  // namespace detail
+
+// All components of one consistent token boundary. The attention history has
+// exactly `position` tokens spread over ceil(position / page size) pages.
 struct Snapshot::State {
   std::uint64_t position = 0;
-  std::vector<TokenId> attention_tokens;
-  std::vector<std::int64_t> recurrent_state;
+  std::vector<std::shared_ptr<detail::TokenPage>> pages;
+  std::shared_ptr<detail::RecurrentBuffer> recurrent;
   std::uint64_t rng_state = 0;
 };
 
@@ -135,9 +279,11 @@ struct RuntimeContext {
     std::uint64_t next_free = kNoBranchSlot;
   };
 
-  explicit RuntimeContext(Config config_value) : config(std::move(config_value)) {}
+  explicit RuntimeContext(Config config_value)
+      : config(std::move(config_value)), ledger(config.max_live_state_bytes) {}
 
   Config config;
+  detail::StorageLedger ledger;
   mutable std::mutex registry_mutex;
   std::vector<BranchSlot> branch_slots;
   std::uint64_t free_branch_head = kNoBranchSlot;
@@ -236,52 +382,126 @@ bool valid_config(const Config& config, std::string* reason) {
     }
     return false;
   }
+  if (config.storage_mode != StorageMode::EagerCopy &&
+      config.storage_mode != StorageMode::Shared) {
+    if (reason != nullptr) {
+      *reason = "storage_mode must be EagerCopy or Shared";
+    }
+    return false;
+  }
+  if (config.attention_page_tokens == 0 ||
+      config.attention_page_tokens >
+          std::numeric_limits<std::size_t>::max() / sizeof(TokenId)) {
+    if (reason != nullptr) {
+      *reason = "attention_page_tokens must be greater than zero";
+    }
+    return false;
+  }
   return true;
 }
 
-std::shared_ptr<Snapshot::State> make_root_state(const Config& config) {
+std::shared_ptr<detail::TokenPage> allocate_page(RuntimeContext& context) {
+  return std::make_shared<detail::TokenPage>(
+      context.ledger, context.config.attention_page_tokens);
+}
+
+std::shared_ptr<detail::RecurrentBuffer> allocate_recurrent(
+    RuntimeContext& context,
+    std::span<const std::int64_t> initial) {
+  return std::make_shared<detail::RecurrentBuffer>(context.ledger, initial);
+}
+
+std::shared_ptr<Snapshot::State> make_root_state(RuntimeContext& context) {
   auto state = std::make_shared<Snapshot::State>();
-  state->recurrent_state.assign(config.recurrent_width, 0);
-  state->rng_state = config.seed;
+  const std::vector<std::int64_t> zeros(context.config.recurrent_width, 0);
+  state->recurrent = allocate_recurrent(context, zeros);
+  state->rng_state = context.config.seed;
   return state;
 }
 
-StateView view_of(const Snapshot::State& state) {
-  return StateView{state.position, state.attention_tokens, state.recurrent_state,
-                   state.rng_state};
+std::size_t filled_tokens(std::uint64_t remaining, std::size_t page_tokens) {
+  return static_cast<std::size_t>(
+      std::min<std::uint64_t>(remaining, page_tokens));
 }
 
-std::vector<float> logits_for(const Snapshot::State& state,
+// Copies every component into storage owned only by the result and reports
+// the number of bytes copied.
+Snapshot::State deep_copy(RuntimeContext& context,
+                          const Snapshot::State& source,
+                          std::uint64_t& copied_bytes) {
+  const std::size_t page_tokens = context.config.attention_page_tokens;
+  Snapshot::State copy;
+  copy.position = source.position;
+  copy.rng_state = source.rng_state;
+  copy.pages.reserve(source.pages.size());
+  std::uint64_t remaining = source.position;
+  std::uint64_t bytes = 0;
+  for (const auto& page : source.pages) {
+    const std::size_t filled = filled_tokens(remaining, page_tokens);
+    auto fresh = allocate_page(context);
+    std::copy_n(page->tokens.begin(), filled, fresh->tokens.begin());
+    copy.pages.push_back(std::move(fresh));
+    bytes += static_cast<std::uint64_t>(filled) * sizeof(TokenId);
+    remaining -= filled;
+  }
+  copy.recurrent = allocate_recurrent(context, source.recurrent->values);
+  bytes += static_cast<std::uint64_t>(source.recurrent->values.size()) *
+           sizeof(std::int64_t);
+  copied_bytes = bytes;
+  return copy;
+}
+
+StateView view_of(const Snapshot::State& state, std::size_t page_tokens) {
+  StateView view;
+  view.position = state.position;
+  view.attention_tokens.reserve(static_cast<std::size_t>(state.position));
+  std::uint64_t remaining = state.position;
+  for (const auto& page : state.pages) {
+    const std::size_t filled = filled_tokens(remaining, page_tokens);
+    view.attention_tokens.insert(
+        view.attention_tokens.end(), page->tokens.begin(),
+        page->tokens.begin() + static_cast<std::ptrdiff_t>(filled));
+    remaining -= filled;
+  }
+  view.recurrent_state = state.recurrent->values;
+  view.rng_state = state.rng_state;
+  return view;
+}
+
+std::vector<float> logits_for(std::uint64_t position,
+                              std::uint64_t rng_state,
+                              std::span<const std::int64_t> recurrent_state,
                               const Config& config) {
   std::vector<float> logits(config.vocabulary_size, 0.0F);
   for (std::uint32_t token = 0; token < config.vocabulary_size; ++token) {
     const std::size_t recurrent_index =
-        static_cast<std::size_t>(token) % state.recurrent_state.size();
-    const auto recurrent = static_cast<std::uint64_t>(
-        state.recurrent_state[recurrent_index]);
+        static_cast<std::size_t>(token) % recurrent_state.size();
+    const auto recurrent =
+        static_cast<std::uint64_t>(recurrent_state[recurrent_index]);
     const std::uint64_t mixed = splitmix64(
-        state.rng_state ^ (static_cast<std::uint64_t>(token) * kMixConstant) ^
-        recurrent ^ (state.position * 0x517cc1b727220a95ULL));
+        rng_state ^ (static_cast<std::uint64_t>(token) * kMixConstant) ^
+        recurrent ^ (position * 0x517cc1b727220a95ULL));
     const auto bucket = static_cast<std::uint32_t>(mixed % 2'000'001ULL);
     logits[token] = static_cast<float>(bucket) / 100'000.0F - 10.0F;
   }
   return logits;
 }
 
-void apply_token(Snapshot::State& state, TokenId token) {
-  const auto position = state.position;
-  state.attention_tokens.push_back(token);
-  for (std::size_t index = 0; index < state.recurrent_state.size(); ++index) {
-    const auto prior = static_cast<std::uint64_t>(state.recurrent_state[index]);
+// Applies one token at `position` to the recurrent and sampling components.
+// The caller writes the token into the attention history separately.
+void apply_token(std::span<std::int64_t> recurrent_state,
+                 std::uint64_t& rng_state,
+                 std::uint64_t position,
+                 TokenId token) {
+  for (std::size_t index = 0; index < recurrent_state.size(); ++index) {
+    const auto prior = static_cast<std::uint64_t>(recurrent_state[index]);
     const auto contribution =
         (static_cast<std::uint64_t>(token) + 1ULL) * (index + 1ULL) + position;
-    state.recurrent_state[index] = static_cast<std::int64_t>(
+    recurrent_state[index] = static_cast<std::int64_t>(
         (prior * 1'315'423'911ULL + contribution) % kRecurrentModulus);
   }
-  state.rng_state = splitmix64(
-      state.rng_state ^ (static_cast<std::uint64_t>(token) + 1ULL) ^
-      (position * kMixConstant));
-  ++state.position;
+  rng_state = splitmix64(rng_state ^ (static_cast<std::uint64_t>(token) + 1ULL) ^
+                         (position * kMixConstant));
 }
 
 }  // namespace
@@ -369,7 +589,10 @@ Result<Snapshot> Runtime::root_snapshot() const {
     id = context_->next_snapshot_id++;
   }
   try {
-    return Snapshot(make_root_state(context_->config), context_, id);
+    return Snapshot(make_root_state(*context_), context_, id);
+  } catch (const detail::BudgetExhausted&) {
+    return make_error(ErrorCode::ResourceExhausted,
+                      "memory budget exceeded by root snapshot state");
   } catch (const std::bad_alloc&) {
     return make_error(ErrorCode::ResourceExhausted,
                       "unable to allocate root snapshot state");
@@ -399,6 +622,25 @@ Result<Branch> Runtime::fork(const Snapshot& snapshot) const {
                         "branch generation must be greater than zero");
     }
   }
+
+  // Build the branch's initial state before reserving a slot so a failed copy
+  // leaves the registry untouched. Shared mode only copies page references.
+  Snapshot::State initial_state;
+  std::uint64_t copied_bytes = 0;
+  try {
+    if (context_->config.storage_mode == StorageMode::EagerCopy) {
+      initial_state = deep_copy(*context_, *snapshot.state_, copied_bytes);
+    } else {
+      initial_state = *snapshot.state_;
+    }
+  } catch (const detail::BudgetExhausted&) {
+    return make_error(ErrorCode::ResourceExhausted,
+                      "memory budget exceeded by eager branch state");
+  } catch (const std::bad_alloc&) {
+    return make_error(ErrorCode::ResourceExhausted,
+                      "unable to allocate branch state");
+  }
+
   try {
     std::lock_guard lock(context_->registry_mutex);
     while (context_->free_branch_head != RuntimeContext::kNoBranchSlot &&
@@ -439,7 +681,8 @@ Result<Branch> Runtime::fork(const Snapshot& snapshot) const {
 
   try {
     auto control = std::make_shared<Branch::Control>(
-        context_, id, generation, *snapshot.state_);
+        context_, id, generation, std::move(initial_state));
+    context_->ledger.record_copy(detail::CopyKind::Fork, copied_bytes);
     return Branch(std::move(control), id, generation);
   } catch (const std::bad_alloc&) {
     std::lock_guard lock(context_->registry_mutex);
@@ -506,61 +749,143 @@ Result<AdvanceResult> Runtime::advance(Branch& branch,
     }
   }
 
-  // All mutations happen to this local eager copy. A rejected allocation or
-  // computation therefore leaves the published branch boundary untouched.
+  // The operation stages every change outside the published state: new or
+  // copy-on-write pages, a private recurrent copy, and the scalar components.
+  // Writes into an exclusively owned tail page only touch slots at or beyond
+  // the published position, which no reader can observe. Publication below
+  // assigns all components together, so a failure at any point (budget,
+  // allocation, injected fault) leaves the branch at its prior boundary and
+  // the staged storage is reclaimed when it goes out of scope.
   control->status = Branch::Control::Status::Advancing;
+  const auto finish = [&] {
+    if (control->abandon_requested.load(std::memory_order_acquire)) {
+      control->status = Branch::Control::Status::Discarded;
+      control->state = Snapshot::State{};
+      context_->release_branch_slot(control->id, control->generation);
+    } else {
+      control->status = Branch::Control::Status::Ready;
+    }
+  };
   try {
     if (context_->config.test_hooks) {
       context_->config.test_hooks->wait_at_advance_gate();
     }
-    Snapshot::State next = control->state;
+    Snapshot::State& published = control->state;
+    const std::size_t page_tokens = context_->config.attention_page_tokens;
+    const std::uint64_t start = published.position;
+    const std::size_t published_pages = published.pages.size();
+    const std::uint64_t end = start + token_ids.size();
+    const std::size_t needed_pages = static_cast<std::size_t>(
+        end / page_tokens + (end % page_tokens != 0 ? 1U : 0U));
+    // Reserving page-table capacity up front keeps publication allocation-free.
+    published.pages.reserve(needed_pages);
+
+    // A page or buffer referenced only by this branch can be updated without a
+    // copy. Owner counts can only fall while this branch is locked.
+    const bool tail_exclusive =
+        published_pages != 0 && published.pages.back().use_count() == 1;
+    const bool recurrent_exclusive = published.recurrent.use_count() == 1;
+
+    std::shared_ptr<detail::TokenPage> cow_tail;
+    std::vector<std::shared_ptr<detail::TokenPage>> new_pages;
+    new_pages.reserve(needed_pages - published_pages);
+    std::shared_ptr<detail::RecurrentBuffer> fresh_recurrent;
+    std::vector<std::int64_t> working;
+    std::span<std::int64_t> recurrent_values;
+    std::uint64_t copied_bytes = 0;
+    std::uint64_t position = start;
+    std::uint64_t rng_state = published.rng_state;
+
     std::size_t applied_tokens = 0;
     for (const TokenId token : token_ids) {
-      apply_token(next, token);
+      if (applied_tokens == 0) {
+        if (recurrent_exclusive) {
+          working = published.recurrent->values;
+          recurrent_values = working;
+        } else {
+          // First independent mutation of shared recurrent state: copy it.
+          fresh_recurrent =
+              allocate_recurrent(*context_, published.recurrent->values);
+          recurrent_values = fresh_recurrent->values;
+          copied_bytes += static_cast<std::uint64_t>(recurrent_values.size()) *
+                          sizeof(std::int64_t);
+        }
+      }
+      const auto page_index = static_cast<std::size_t>(position / page_tokens);
+      const auto slot = static_cast<std::size_t>(position % page_tokens);
+      detail::TokenPage* page = nullptr;
+      if (page_index < published_pages) {
+        // Only the published tail page can still have free slots.
+        if (tail_exclusive) {
+          page = published.pages.back().get();
+        } else {
+          if (!cow_tail) {
+            const auto filled = static_cast<std::size_t>(start % page_tokens);
+            cow_tail = allocate_page(*context_);
+            std::copy_n(published.pages.back()->tokens.begin(), filled,
+                        cow_tail->tokens.begin());
+            copied_bytes +=
+                static_cast<std::uint64_t>(filled) * sizeof(TokenId);
+          }
+          page = cow_tail.get();
+        }
+      } else {
+        const std::size_t staged_index = page_index - published_pages;
+        if (staged_index == new_pages.size()) {
+          new_pages.push_back(allocate_page(*context_));
+        }
+        page = new_pages[staged_index].get();
+      }
+      page->tokens[slot] = token;
+      apply_token(recurrent_values, rng_state, position, token);
+      ++position;
       ++applied_tokens;
       if (context_->config.test_hooks &&
           context_->config.test_hooks->fail_after_token_count(applied_tokens)) {
         throw std::bad_alloc();
       }
     }
-    AdvanceResult result{next.position, logits_for(next, context_->config)};
-    control->state = std::move(next);
-    if (control->abandon_requested.load(std::memory_order_acquire)) {
-      control->status = Branch::Control::Status::Discarded;
-      control->state = Snapshot::State{};
-      context_->release_branch_slot(control->id, control->generation);
-    } else {
-      control->status = Branch::Control::Status::Ready;
+
+    const std::span<const std::int64_t> final_recurrent =
+        applied_tokens == 0
+            ? std::span<const std::int64_t>(published.recurrent->values)
+            : std::span<const std::int64_t>(recurrent_values);
+    AdvanceResult result{
+        position,
+        logits_for(position, rng_state, final_recurrent, context_->config)};
+
+    // Publish attention, recurrent, and scalar state at the same boundary.
+    if (cow_tail) {
+      published.pages.back() = std::move(cow_tail);
     }
+    for (auto& page : new_pages) {
+      published.pages.push_back(std::move(page));
+    }
+    if (fresh_recurrent) {
+      published.recurrent = std::move(fresh_recurrent);
+    } else if (applied_tokens != 0) {
+      std::copy(working.begin(), working.end(),
+                published.recurrent->values.begin());
+    }
+    published.position = position;
+    published.rng_state = rng_state;
+    context_->ledger.record_copy(detail::CopyKind::Mutation, copied_bytes);
+    finish();
     return result;
+  } catch (const detail::BudgetExhausted&) {
+    finish();
+    return make_error(ErrorCode::ResourceExhausted,
+                      "memory budget exceeded by the advanced branch state");
   } catch (const std::bad_alloc&) {
-    if (control->abandon_requested.load(std::memory_order_acquire)) {
-      control->status = Branch::Control::Status::Discarded;
-      control->state = Snapshot::State{};
-      context_->release_branch_slot(control->id, control->generation);
-    } else {
-      control->status = Branch::Control::Status::Ready;
-    }
+    finish();
     return make_error(ErrorCode::ResourceExhausted,
                       "unable to allocate the advanced branch state");
   } catch (const std::exception& exception) {
-    if (control->abandon_requested.load(std::memory_order_acquire)) {
-      control->status = Branch::Control::Status::Discarded;
-      control->state = Snapshot::State{};
-      context_->release_branch_slot(control->id, control->generation);
-    } else {
-      control->status = Branch::Control::Status::Ready;
-    }
+    finish();
     return make_error(ErrorCode::InternalFailure,
                       std::string("reference advance failed: ") + exception.what());
   } catch (...) {
-    if (control->abandon_requested.load(std::memory_order_acquire)) {
-      control->status = Branch::Control::Status::Discarded;
-      control->state = Snapshot::State{};
-      context_->release_branch_slot(control->id, control->generation);
-    } else {
-      control->status = Branch::Control::Status::Ready;
-    }
+    finish();
     return make_error(ErrorCode::InternalFailure, "reference advance failed");
   }
 }
@@ -614,8 +939,19 @@ Result<std::optional<Snapshot>> Runtime::discard_or_keep(
           context_->config.test_hooks->consume_keep_failure()) {
         throw std::bad_alloc();
       }
-      auto immutable_state =
-          std::make_shared<const Snapshot::State>(control->state);
+      // The snapshot takes every component at the branch's completed
+      // boundary in one step. EagerCopy keeps the baseline's independent
+      // copy; Shared transfers the branch's storage without copying.
+      std::shared_ptr<const Snapshot::State> immutable_state;
+      std::uint64_t copied_bytes = 0;
+      if (context_->config.storage_mode == StorageMode::EagerCopy) {
+        immutable_state = std::make_shared<const Snapshot::State>(
+            deep_copy(*context_, control->state, copied_bytes));
+      } else {
+        immutable_state =
+            std::make_shared<const Snapshot::State>(std::move(control->state));
+      }
+      context_->ledger.record_copy(detail::CopyKind::Keep, copied_bytes);
       kept = Snapshot(std::move(immutable_state),
                       std::shared_ptr<const RuntimeContext>(context_), snapshot_id);
       control->status = Branch::Control::Status::Kept;
@@ -643,6 +979,9 @@ Result<std::optional<Snapshot>> Runtime::discard_or_keep(
     control->state = Snapshot::State{};
     branch.active_ = false;
     return kept;
+  } catch (const detail::BudgetExhausted&) {
+    return make_error(ErrorCode::ResourceExhausted,
+                      "memory budget exceeded by the kept snapshot");
   } catch (const std::bad_alloc&) {
     return make_error(ErrorCode::ResourceExhausted,
                       "unable to publish the kept snapshot");
@@ -663,7 +1002,7 @@ Result<StateView> Runtime::inspect(const Snapshot& snapshot) const {
     return make_error(ErrorCode::WrongRuntime,
                       "snapshot belongs to a different runtime");
   }
-  return view_of(*snapshot.state_);
+  return view_of(*snapshot.state_, context_->config.attention_page_tokens);
 }
 
 Result<StateView> Runtime::inspect(const Branch& branch) const {
@@ -696,7 +1035,14 @@ Result<StateView> Runtime::inspect(const Branch& branch) const {
   if (control->status != Branch::Control::Status::Ready) {
     return make_error(ErrorCode::Busy, "branch is not at a readable boundary");
   }
-  return view_of(control->state);
+  return view_of(control->state, context_->config.attention_page_tokens);
+}
+
+MemoryStats Runtime::memory_stats() const {
+  if (!context_) {
+    return MemoryStats{};
+  }
+  return context_->ledger.stats();
 }
 
 }  // namespace branchforge

@@ -23,10 +23,50 @@ budget, and generation or sampling is not part of this milestone. An empty
 sequence is valid and returns logits for the current boundary without changing
 state.
 
-Snapshots are immutable and copyable. `fork` eagerly copies the toy model's
+Snapshots are immutable and copyable. A snapshot covers the toy model's
 append-only attention history, recurrent state, position, and sampling state.
-The copy is deliberate correctness baseline behavior; this release does not
-promise constant-time or zero-copy branching.
+
+## State storage
+
+`Config::storage_mode` selects how that state is stored. Both modes produce the
+same `StateView`, logits, errors, and handle behavior; only storage cost differs.
+
+- `StorageMode::Shared` (default): attention history lives in fixed-size pages of
+  `Config::attention_page_tokens` tokens (default 16). Snapshots and branches
+  share pages by reference count. Filled slots are never rewritten; a branch
+  appends in place only to a page it holds alone, and copies a shared partially
+  filled tail page before its first write (copy-on-write). Recurrent state is
+  shared at `fork` and copied in full on the branch's first non-empty `advance`,
+  so that advance pays the copy that `fork` skipped. KEEP hands the branch's
+  storage to the new snapshot without copying.
+- `StorageMode::EagerCopy`: `fork` and KEEP copy every component, as the
+  runtime did before sharing was added. It is kept as the correctness baseline.
+
+`advance` stages its changes and publishes attention, recurrent, and sampling
+state together at the new boundary. A failed advance or KEEP publishes nothing
+and frees whatever it staged. For failure atomicity, an advance on unshared
+recurrent state computes in a temporary working copy that is not counted as
+live state.
+
+`Runtime::memory_stats()` reports live attention pages and recurrent buffers
+with their bytes (each physical allocation counted once, pages at full
+capacity), bytes referenced by more than one snapshot or branch, cumulative
+bytes copied by fork, KEEP, and copy-on-write/first-advance mutation, and
+cumulative allocations and frees. Handle and page-table metadata is not counted.
+A page or buffer is freed when no snapshot, branch, or in-progress advance
+references it; releasing a parent snapshot leaves pages its children still use
+alive. After every snapshot and branch is released, live counts return to zero.
+
+`Config::max_live_state_bytes` (0 means unlimited) caps live page and buffer
+bytes. An operation that would exceed it returns `ResourceExhausted` and leaves
+every branch and snapshot at its prior boundary; retained snapshots are never
+evicted. In Shared mode `fork`, KEEP, and empty advances allocate no counted
+storage, so the budget can only reject `root_snapshot` and non-empty advances;
+in EagerCopy mode it can also reject `fork` and KEEP. Budget outcomes therefore
+depend on the storage mode.
+
+No constant-time or zero-copy claim is made, and no performance measurements
+have been taken.
 
 `KEEP` publishes a completed immutable snapshot and consumes the mutable branch.
 `DISCARD` invalidates the branch and publishes no snapshot. A branch cannot be
@@ -43,9 +83,10 @@ examples; it is not a representation of a production model's internal state.
 This milestone is intentionally synchronous. A branch mutation uses a
 try-locked branch guard and reports `Busy` if another mutation is in progress,
 but there are no asynchronous operation handles, cancellation, device leases,
-memory backpressure, or deferred device reclamation yet. The eager state copy
-also means the implementation does not measure or provide shared attention
-pages, recurrent copy-on-write, checkpoint/replay, or a real model adapter.
+waiting backpressure, or device memory yet; a discard during an advance still
+returns `Busy`. Finer-grained recurrent deltas, sliding-window components,
+checkpoint/replay, eviction policies, benchmarks, and a real model adapter
+remain future work.
 
 Model and adapter compatibility is represented by each runtime's context
 ownership; snapshots cannot be used with another runtime. Sampling stream

@@ -22,6 +22,18 @@ using branchforge::Snapshot;
 using branchforge::TestHooks;
 using branchforge::TokenId;
 
+// Every semantic check below runs once per storage mode; observable behavior
+// must not depend on how state is stored.
+branchforge::StorageMode g_storage_mode = branchforge::StorageMode::Shared;
+
+Config base_config() {
+  Config config;
+  config.storage_mode = g_storage_mode;
+  // Small pages make the short histories in these tests span several pages.
+  config.attention_page_tokens = 2;
+  return config;
+}
+
 void require(bool condition, const std::string& message) {
   if (!condition) {
     throw std::runtime_error(message);
@@ -59,7 +71,7 @@ void require_view(const branchforge::Result<branchforge::StateView>& result,
 
 void test_independent_branches_and_keep() {
   const std::array<TokenId, 0> no_tokens{};
-  Runtime runtime;
+  Runtime runtime(base_config());
   const auto root_result = runtime.root_snapshot();
   require(root_result, "root snapshot creation failed");
   const Snapshot root = root_result.value();
@@ -125,7 +137,7 @@ void test_independent_branches_and_keep() {
 
 void test_supplied_tokens_and_atomic_failures() {
   const std::array<TokenId, 0> no_tokens{};
-  Config config;
+  Config config = base_config();
   config.vocabulary_size = 8;
   config.recurrent_width = 3;
   config.max_position = 4;
@@ -172,8 +184,8 @@ void test_supplied_tokens_and_atomic_failures() {
 
 void test_checked_contexts_and_handles() {
   const std::array<TokenId, 0> no_tokens{};
-  Runtime first;
-  Runtime second;
+  Runtime first(base_config());
+  Runtime second(base_config());
   const Snapshot first_root = first.root_snapshot().value();
   const Snapshot second_root = second.root_snapshot().value();
 
@@ -205,7 +217,7 @@ void test_checked_contexts_and_handles() {
 }
 
 void test_duplicate_finalization_is_rejected() {
-  Runtime runtime;
+  Runtime runtime(base_config());
   const auto root = runtime.root_snapshot().value();
   auto branch_result = runtime.fork(root);
   require(branch_result, "duplicate-finalization fork failed");
@@ -217,7 +229,7 @@ void test_duplicate_finalization_is_rejected() {
 }
 
 void test_invalid_decision_is_atomic() {
-  Runtime runtime;
+  Runtime runtime(base_config());
   const auto root = runtime.root_snapshot().value();
   auto branch_result = runtime.fork(root);
   require(branch_result, "invalid-decision fork failed");
@@ -231,7 +243,7 @@ void test_invalid_decision_is_atomic() {
 }
 
 void test_full_state_and_logits_match_eager_reference() {
-  Runtime runtime;
+  Runtime runtime(base_config());
   const auto root = runtime.root_snapshot().value();
   auto first_result = runtime.fork(root);
   auto second_result = runtime.fork(root);
@@ -269,7 +281,7 @@ void test_full_state_and_logits_match_eager_reference() {
 
 void test_advance_failure_is_atomic_after_partial_candidate_update() {
   auto hooks = std::make_shared<TestHooks>();
-  Config config;
+  Config config = base_config();
   config.test_hooks = hooks;
   Runtime runtime(config);
   const auto root = runtime.root_snapshot().value();
@@ -301,7 +313,7 @@ void test_advance_failure_is_atomic_after_partial_candidate_update() {
 
 void test_keep_failure_is_atomic() {
   auto hooks = std::make_shared<TestHooks>();
-  Config config;
+  Config config = base_config();
   config.test_hooks = hooks;
   Runtime runtime(config);
   const auto root = runtime.root_snapshot().value();
@@ -330,7 +342,7 @@ void test_keep_failure_is_atomic() {
 
 void test_busy_is_deterministic() {
   auto hooks = std::make_shared<TestHooks>();
-  Config config;
+  Config config = base_config();
   config.test_hooks = hooks;
   Runtime runtime(config);
   const auto root = runtime.root_snapshot().value();
@@ -356,7 +368,7 @@ void test_busy_is_deterministic() {
 }
 
 void test_move_assignment_releases_destination_slot() {
-  Runtime runtime;
+  Runtime runtime(base_config());
   const auto root = runtime.root_snapshot().value();
   auto destination_result = runtime.fork(root);
   auto source_result = runtime.fork(root);
@@ -384,7 +396,7 @@ void test_move_assignment_releases_destination_slot() {
 
 void test_generation_exhaustion_is_not_reused() {
   auto hooks = std::make_shared<TestHooks>();
-  Config config;
+  Config config = base_config();
   config.test_hooks = hooks;
   Runtime runtime(config);
   const auto root = runtime.root_snapshot().value();
@@ -409,7 +421,7 @@ void test_generation_exhaustion_is_not_reused() {
 }
 
 void test_raii_releases_unfinalized_branch() {
-  Runtime runtime;
+  Runtime runtime(base_config());
   const auto root = runtime.root_snapshot().value();
   std::uint64_t old_id = 0;
   std::uint64_t old_generation = 0;
@@ -433,22 +445,29 @@ void test_raii_releases_unfinalized_branch() {
 }  // namespace
 
 int main() {
-  try {
-    test_independent_branches_and_keep();
-    test_supplied_tokens_and_atomic_failures();
-    test_checked_contexts_and_handles();
-    test_duplicate_finalization_is_rejected();
-    test_invalid_decision_is_atomic();
-    test_full_state_and_logits_match_eager_reference();
-    test_advance_failure_is_atomic_after_partial_candidate_update();
-    test_keep_failure_is_atomic();
-    test_busy_is_deterministic();
-    test_move_assignment_releases_destination_slot();
-    test_generation_exhaustion_is_not_reused();
-    test_raii_releases_unfinalized_branch();
-  } catch (const std::exception& exception) {
-    std::cerr << "branchforge_tests: " << exception.what() << '\n';
-    return 1;
+  for (const auto mode : {branchforge::StorageMode::EagerCopy,
+                          branchforge::StorageMode::Shared}) {
+    g_storage_mode = mode;
+    const char* mode_name =
+        mode == branchforge::StorageMode::Shared ? "shared" : "eager";
+    try {
+      test_independent_branches_and_keep();
+      test_supplied_tokens_and_atomic_failures();
+      test_checked_contexts_and_handles();
+      test_duplicate_finalization_is_rejected();
+      test_invalid_decision_is_atomic();
+      test_full_state_and_logits_match_eager_reference();
+      test_advance_failure_is_atomic_after_partial_candidate_update();
+      test_keep_failure_is_atomic();
+      test_busy_is_deterministic();
+      test_move_assignment_releases_destination_slot();
+      test_generation_exhaustion_is_not_reused();
+      test_raii_releases_unfinalized_branch();
+    } catch (const std::exception& exception) {
+      std::cerr << "branchforge_tests (" << mode_name
+                << " storage): " << exception.what() << '\n';
+      return 1;
+    }
   }
   std::cout << "branchforge_tests: all semantic checks passed\n";
   return 0;
