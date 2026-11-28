@@ -8,7 +8,10 @@ The workflow runs on pull requests, pushes to `main`, and manual dispatch.
 | Ubuntu 24.04 | Clang 18 | Debug, address and undefined-behavior sanitizers |
 | macOS 15 | Apple Clang | Release, warnings as errors |
 
-All jobs build the portable CPU implementation and run CTest. No GPU or serving
+All jobs build the portable CPU implementation and run CTest. The two Release
+jobs also run `scripts/check_install.py`: it installs into a temporary prefix,
+builds and runs a separate CMake project against the installed
+`branchforge::branchforge` package, and runs the installed demo. No GPU or serving
 engine is tested. Actions are pinned to immutable revisions; repository access is
 read-only and checkout credentials are not persisted. Tests must exist to pass.
 
@@ -17,6 +20,13 @@ extracts it into a clean directory, builds and tests the extracted source, and
 uploads `source.tar.gz` with `SHA256SUMS`. Artifacts expire after 14 days. This is
 continuous delivery of a tested source bundle, not an installed service or a
 published package release. Pull requests do not run the delivery job.
+
+Releases use a separate workflow, `release.yml`, triggered by a `v*` tag or a
+manual dispatch with a tag. It checks the tag against the CMake project version,
+reruns the test matrix, builds binary bundles for Linux x86_64, Linux arm64 and
+macOS arm64, builds and tests a source archive that must contain no local
+planning or tool files, and creates a draft GitHub release with `SHA256SUMS`.
+Only that final job has write access. See [releasing](../docs/RELEASING.md).
 
 The workflow becomes active when pushed to a GitHub repository with Actions
 enabled. Configure branch protection to require the three test jobs before
@@ -33,3 +43,10 @@ ctest --test-dir build --output-on-failure --no-tests=error
 
 For the sanitizer job, use `clang++-18`, `Debug`, and append
 `-fsanitize=address,undefined -fno-omit-frame-pointer` to the compiler flags.
+
+To reproduce the install check of a Release job:
+
+```sh
+python3 scripts/check_install.py --workdir build-install-check \
+  --compiler g++-13 --cxx-flags="-Wall -Wextra -Wpedantic -Werror"
+```

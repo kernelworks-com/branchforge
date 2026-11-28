@@ -49,7 +49,8 @@ snapshot unchanged too. The recurrent values are deterministic toy-model state.
 `advance` takes token IDs, not a number of tokens to generate. Check each returned
 `Result` before using its value. The [complete C++ example](examples/branch_explorer.cpp)
 shows error handling, branching, inspection, and cleanup. See the
-[API reference](docs/REFERENCE.md) for ownership and failure behavior.
+[API reference](docs/REFERENCE.md) for ownership and failure behavior, and the
+[semantics tables](docs/SEMANTICS.md) for legal transitions and rejected operations.
 
 ## What works today
 
@@ -79,3 +80,4 @@ build problems. Synthetic examples are preferred over customer data.
 
 Branchforge is an independent [Kernelworks](https://github.com/kernelworks-com)
 project; no sibling project is required. Licensed under [Apache-2.0](LICENSE).
+Changes are listed in the [changelog](CHANGELOG.md).
