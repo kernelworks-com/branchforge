@@ -49,6 +49,32 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-isystem$(xcru
 If your terminal shows `dquote>`, a pasted double quote was left unclosed.
 Press Ctrl+C and paste the complete single-line command again.
 
+## Install and use from CMake
+
+Install the static library, headers, CMake package, `branchforge_demo` and
+documentation into a prefix of your choice:
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel 2
+cmake --install build --prefix "$HOME/.local/branchforge"
+```
+
+In your project's `CMakeLists.txt`:
+
+```cmake
+find_package(branchforge 0.1 CONFIG REQUIRED)
+add_executable(app main.cpp)
+target_link_libraries(app PRIVATE branchforge::branchforge)
+```
+
+Configure your project with `-DCMAKE_PREFIX_PATH="$HOME/.local/branchforge"`.
+In the 0.x series a package only satisfies requests for its own major and minor
+version. `#include <branchforge/version.hpp>` provides
+`BRANCHFORGE_VERSION_STRING`. To check an install end to end, run
+`python3 scripts/check_install.py --workdir build-install-check`; on macOS,
+pass the `-isystem` flag shown above with `--cxx-flags` if you need it.
+
 ## Report a build issue
 
 Include your operating system, compiler and CMake versions, the command you ran,
