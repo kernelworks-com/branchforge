@@ -44,3 +44,38 @@ install(EXPORT branchforgeTargets
   NAMESPACE branchforge::
   DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/branchforge
 )
+
+# Version header, CMake package configuration, demo, and documentation.
+configure_file(cmake/version.hpp.in
+  ${CMAKE_CURRENT_BINARY_DIR}/include/branchforge/version.hpp
+  @ONLY
+)
+target_include_directories(branchforge
+  PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
+)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/include/branchforge/version.hpp
+  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/branchforge
+)
+
+include(CMakePackageConfigHelpers)
+set(BRANCHFORGE_CMAKE_INSTALL_DIR ${CMAKE_INSTALL_LIBDIR}/cmake/branchforge)
+configure_package_config_file(cmake/branchforgeConfig.cmake.in
+  ${CMAKE_CURRENT_BINARY_DIR}/branchforgeConfig.cmake
+  INSTALL_DESTINATION ${BRANCHFORGE_CMAKE_INSTALL_DIR}
+)
+# 0.x releases make no compatibility promise across minor versions.
+write_basic_package_version_file(
+  ${CMAKE_CURRENT_BINARY_DIR}/branchforgeConfigVersion.cmake
+  VERSION ${PROJECT_VERSION}
+  COMPATIBILITY SameMinorVersion
+)
+install(FILES
+  ${CMAKE_CURRENT_BINARY_DIR}/branchforgeConfig.cmake
+  ${CMAKE_CURRENT_BINARY_DIR}/branchforgeConfigVersion.cmake
+  DESTINATION ${BRANCHFORGE_CMAKE_INSTALL_DIR}
+)
+
+install(TARGETS branchforge_demo RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES LICENSE README.md CHANGELOG.md DESTINATION ${CMAKE_INSTALL_DOCDIR})
+install(DIRECTORY docs/ DESTINATION ${CMAKE_INSTALL_DOCDIR}/docs)
