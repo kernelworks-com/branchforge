@@ -148,12 +148,12 @@ jobs:
           mkdir -p dist unpacked
           git archive --format=tar --prefix="$NAME/" HEAD | gzip -n > "dist/$NAME.tar.gz"
           tar -xzf "dist/$NAME.tar.gz" -C unpacked
-      - name: Reject private files in the archive
+      - name: Reject private and hidden files in the archive
         run: |
           tar -tzf "dist/$NAME.tar.gz" > archive-files.txt
           if grep -Ei '(^|/)(agents\.md|agent\.md|plan\.md)$' archive-files.txt \
-            || grep -E '(^|/)(\.private|\.claude|\.codex)(/|$)' archive-files.txt \
-            || grep -E '(^|/)\.env$' archive-files.txt; then
+            || grep -E '(^|/)\.[^/]+' archive-files.txt \
+               | grep -Ev '^[^/]+/(\.github/|\.gitignore$|\.gitattributes$)'; then
             echo "::error::source archive contains private files (listed above)"
             exit 1
           fi

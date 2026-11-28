@@ -117,13 +117,13 @@ def main():
 
     manifest = [Path(line) for line in
                 (build / 'install_manifest.txt').read_text().splitlines() if line]
-    forbidden = {'agents.md', 'agent.md', 'plan.md', '.private', '.env',
-                 '.claude', '.codex', '.git'}
+    forbidden = {'agents.md', 'agent.md', 'plan.md'}
     for path in manifest:
         if not path.is_relative_to(prefix):
             raise RuntimeError(f'installed file outside the prefix: {path}')
-        if forbidden.intersection(part.lower() for part in path.parts):
-            raise RuntimeError(f'private or repository file was installed: {path}')
+        parts = [part.lower() for part in path.relative_to(prefix).parts]
+        if forbidden.intersection(parts) or any(p.startswith('.') for p in parts):
+            raise RuntimeError(f'private or hidden file was installed: {path}')
 
     libdirs = [d for d in ('lib', 'lib64') if (prefix / d / 'cmake/branchforge').is_dir()]
     if len(libdirs) != 1:
