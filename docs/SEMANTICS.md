@@ -34,7 +34,7 @@ A valid snapshot is immutable. Copies share the same immutable state and id.
 | — | `root_snapshot()` | New valid snapshot: position 0, empty attention history, recurrent state of `recurrent_width` zeros, RNG state `seed`. Each call gets a new id. | `test_independent_branches_and_keep` |
 | valid snapshot | copy the `Snapshot` | Both handles valid, same id, same immutable state. | `test_independent_branches_and_keep` |
 | valid snapshot | `reset()` | Handle becomes empty (`valid()` false, `id()` 0). Other copies are unaffected. | *code only* |
-| valid snapshot | `fork(snapshot)` | New active branch, Ready, holding an eager copy of every component. The snapshot is unchanged. | `test_independent_branches_and_keep` |
+| valid snapshot | `fork(snapshot)` | New active branch, Ready, at the snapshot's boundary (storage is shared or copied depending on `Config::storage_mode`). The snapshot is unchanged. | `test_independent_branches_and_keep` |
 | Ready | `advance(branch, tokens)`, n ≥ 1 valid tokens | Ready → Advancing → Ready. Exactly those tokens are applied in order; position grows by n. Returns the new position and `vocabulary_size` logits. Siblings and the source snapshot are unchanged. | `test_independent_branches_and_keep`, `test_full_state_and_logits_match_eager_reference` |
 | Ready | `advance(branch, {})` | Ready, state unchanged; returns logits for the current boundary. | `test_supplied_tokens_and_atomic_failures` |
 | Ready | `inspect(branch)` | Ready, unchanged; returns a copy of the state. | `test_independent_branches_and_keep` |
@@ -49,8 +49,9 @@ A valid snapshot is immutable. Copies share the same immutable state and id.
 | finalized at the maximum generation | later `fork` | The slot is retired and never reused; a fresh slot is allocated. | `test_generation_exhaustion_is_not_reused` |
 
 Branches never merge. KEEP does not combine a branch with its parent; it only
-publishes that branch's own boundary. Because `fork` copies eagerly, releasing
-a snapshot never affects branches already forked from it.
+publishes that branch's own boundary. Releasing a snapshot never affects branches already forked from it: in
+`EagerCopy` mode they hold their own copies, and in `Shared` mode the storage
+they still reference stays alive until the last owner is gone.
 
 ## Rejected operations
 
@@ -69,7 +70,7 @@ first matching row determines the code.
 | Branch was kept or discarded (including after slot reuse) | `StaleHandle` | unchanged | `test_independent_branches_and_keep` |
 | Position plus token count would exceed `max_position` | `PositionLimit` | unchanged (checked before any token is applied) | `test_supplied_tokens_and_atomic_failures` |
 | A token ID is `>= vocabulary_size` | `InvalidToken` | unchanged (checked before any token is applied) | `test_supplied_tokens_and_atomic_failures` |
-| Allocation fails while computing the new state | `ResourceExhausted` | unchanged; branch Ready at its prior boundary | `test_advance_failure_is_atomic_after_partial_candidate_update` |
+| Allocation fails or `Config::max_live_state_bytes` would be exceeded while computing the new state | `ResourceExhausted` | unchanged; branch Ready at its prior boundary | `test_advance_failure_is_atomic_after_partial_candidate_update` |
 | Any other exception while computing | `InternalFailure` | unchanged; branch Ready at its prior boundary | *code only* |
 
 The new state is computed on a private copy and published only on success, so

@@ -41,7 +41,7 @@ snapshot unchanged too. The recurrent values are deterministic toy-model state.
 
 | Operation | What you get |
 |---|---|
-| `fork(snapshot)` | An independent mutable branch copied from a snapshot. |
+| `fork(snapshot)` | An independent mutable branch starting at a snapshot. |
 | `advance(branch, token_ids)` | Updated state and toy logits after consuming those exact token IDs. |
 | `discard_or_keep(branch, Keep)` | An immutable snapshot you can fork again. |
 | `discard_or_keep(branch, Discard)` | A retired branch with no retained snapshot. |
@@ -54,13 +54,15 @@ shows error handling, branching, inspection, and cleanup. See the
 
 ## What works today
 
-- Independent copies of token history, recurrent state, position, and RNG state.
+- Independent branches over token history, recurrent state, position, and RNG state.
+- Shared history pages with copy-on-write, an eager-copy mode for comparison, and
+  memory accounting through `memory_stats()`.
 - Immutable snapshots, checked branch handles, and stale-handle rejection.
 - Atomic advance and KEEP failures: rejected work preserves the prior branch state.
 - A `Busy` result when another mutation holds the branch, plus automatic cleanup.
 
-Branches use eager copies. Shared memory pages, copy-on-write, a sampler, async
-operations, and GPU/real-model backends are future work. Branches do not merge, and
+A sampler, async operations, cancellation, and GPU/real-model backends are future
+work. Branches do not merge, and
 application side effects are outside the snapshot. No performance advantage is
 claimed for the toy backend.
 

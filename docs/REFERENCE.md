@@ -39,8 +39,8 @@ same `StateView`, logits, errors, and handle behavior; only storage cost differs
   shared at `fork` and copied in full on the branch's first non-empty `advance`,
   so that advance pays the copy that `fork` skipped. KEEP hands the branch's
   storage to the new snapshot without copying.
-- `StorageMode::EagerCopy`: `fork` and KEEP copy every component, as in the first
-  release. It is kept as the correctness baseline.
+- `StorageMode::EagerCopy`: `fork` and KEEP copy every component, as the
+  runtime did before sharing was added. It is kept as the correctness baseline.
 
 `advance` stages its changes and publishes attention, recurrent, and sampling
 state together at the new boundary. A failed advance or KEEP publishes nothing

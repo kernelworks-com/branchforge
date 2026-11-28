@@ -20,6 +20,17 @@ package accepts only requests for the same major and minor version.
 - A release workflow for `v*` tags: tag/version check, the CI test matrix,
   Linux x86_64, Linux arm64 and macOS arm64 binary bundles, a tested source
   archive, `SHA256SUMS`, and a draft GitHub release.
+- Shared state storage, now the default (`StorageMode::Shared`): attention
+  history is kept in reference-counted pages of `Config::attention_page_tokens`
+  tokens with copy-on-write for a shared partially filled page, and recurrent
+  state is shared at `fork` and copied on the branch's first non-empty
+  `advance`. `StorageMode::EagerCopy` keeps the earlier copy-everything
+  behavior as a correctness baseline. Results are identical in both modes.
+- `Runtime::memory_stats()` and an optional `Config::max_live_state_bytes`
+  budget that makes an operation fail with `ResourceExhausted` and leave state
+  unchanged.
+- A randomized lifecycle test that drives both storage modes with the same
+  operations and compares every live branch and snapshot after each step.
 - `docs/SEMANTICS.md`: legal branch and snapshot transitions of the
   synchronous runtime and the error code of every rejected operation.
 - `docs/RELEASING.md` and an install section in `docs/BUILDING.md`.
