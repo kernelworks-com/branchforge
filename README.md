@@ -62,10 +62,9 @@ shows error handling, branching, inspection, and cleanup. See the
 - A `Busy` result when another mutation holds the branch, plus automatic cleanup.
 
 A sampler, async operations, cancellation, and GPU/real-model backends are future
-work. Branches do not merge, and
-application side effects are outside the snapshot. The [CPU benchmark](docs/BENCHMARKS.md)
-measures only the toy runtime's storage and lifecycle cost; no performance
-advantage is claimed for real models.
+work. Branches do not merge, and application side effects are outside the
+snapshot. The [CPU benchmark](docs/BENCHMARKS.md) measures only the toy runtime's
+storage and lifecycle cost; no performance advantage is claimed for real models.
 
 ## Tests and feedback
 

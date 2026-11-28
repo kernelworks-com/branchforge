@@ -7,8 +7,20 @@ package accepts only requests for the same major and minor version.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-11-28
+
+First release. CPU only: the backend is a deterministic toy model used to test
+branch semantics, not a real model. No GPU, sampler, asynchronous operations or
+cancellation.
+
 ### Added
 
+- Synchronous CPU reference runtime: immutable `Snapshot` handles, move-only
+  checked `Branch` handles with slot generations, exact supplied-token `advance`, KEEP/DISCARD finalization, `Busy`
+  rejection, atomic failure behavior, a deterministic toy model with
+  attention-history and recurrent state, a semantic test suite, and the
+  `branchforge_demo` example. It is a semantic reference, not a real model
+  backend.
 - `find_package(branchforge CONFIG)` support: the install now includes
   `branchforgeConfig.cmake` and `branchforgeConfigVersion.cmake` next to the
   exported targets, a generated `branchforge/version.hpp`, the
@@ -41,12 +53,5 @@ package accepts only requests for the same major and minor version.
   runs it with `--quick` as a smoke test. Method, one recorded run and its
   limits are in `docs/BENCHMARKS.md`.
 
-### Already on main
-
-- Synchronous CPU reference runtime: immutable `Snapshot` handles, move-only
-  checked `Branch` handles with slot generations, eager copies on `fork`,
-  exact supplied-token `advance`, KEEP/DISCARD finalization, `Busy`
-  rejection, atomic failure behavior, a deterministic toy model with
-  attention-history and recurrent state, a semantic test suite, and the
-  `branchforge_demo` example. It is a semantic reference, not a real model
-  backend.
+[Unreleased]: https://github.com/kernelworks-com/branchforge/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/kernelworks-com/branchforge/releases/tag/v0.1.0
