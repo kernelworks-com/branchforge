@@ -53,4 +53,4 @@ Press Ctrl+C and paste the complete single-line command again.
 
 Include your operating system, compiler and CMake versions, the command you ran,
 and its error output. Remove private paths, credentials, and customer data before
-sharing logs. For the automated build matrix, see [CI details](../.github/README.md).
+sharing logs. For the automated build matrix, see [CI details](../.github/CI.md).
