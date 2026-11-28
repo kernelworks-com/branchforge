@@ -65,8 +65,8 @@ storage, so the budget can only reject `root_snapshot` and non-empty advances;
 in EagerCopy mode it can also reject `fork` and KEEP. Budget outcomes therefore
 depend on the storage mode.
 
-No constant-time or zero-copy claim is made, and no performance measurements
-have been taken.
+No constant-time or zero-copy claim is made. The [CPU benchmark](BENCHMARKS.md)
+measures the storage and lifecycle cost of both modes on the toy backend only.
 
 `KEEP` publishes a completed immutable snapshot and consumes the mutable branch.
 `DISCARD` invalidates the branch and publishes no snapshot. A branch cannot be
@@ -85,8 +85,8 @@ try-locked branch guard and reports `Busy` if another mutation is in progress,
 but there are no asynchronous operation handles, cancellation, device leases,
 waiting backpressure, or device memory yet; a discard during an advance still
 returns `Busy`. Finer-grained recurrent deltas, sliding-window components,
-checkpoint/replay, eviction policies, benchmarks, and a real model adapter
-remain future work.
+checkpoint/replay, eviction policies, real-model benchmarks, and a real model
+adapter remain future work.
 
 Model and adapter compatibility is represented by each runtime's context
 ownership; snapshots cannot be used with another runtime. Sampling stream

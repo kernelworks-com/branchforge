@@ -34,6 +34,12 @@ package accepts only requests for the same major and minor version.
 - `docs/SEMANTICS.md`: legal branch and snapshot transitions of the
   synchronous runtime and the error code of every rejected operation.
 - `docs/RELEASING.md` and an install section in `docs/BUILDING.md`.
+- `branchforge_benchmark` (option `BRANCHFORGE_BUILD_BENCHMARKS`, default on,
+  not installed): a single-threaded CPU benchmark of fork, advance, KEEP,
+  DISCARD and release latency, peak live bytes and copied bytes in both
+  storage modes on the toy backend, with a cross-mode equality check. CTest
+  runs it with `--quick` as a smoke test. Method, one recorded run and its
+  limits are in `docs/BENCHMARKS.md`.
 
 ### Already on main
 

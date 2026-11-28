@@ -14,6 +14,9 @@ builds and runs a separate CMake project against the installed
 `branchforge::branchforge` package, and runs the installed demo. No GPU or serving
 engine is tested. Actions are pinned to immutable revisions; repository access is
 read-only and checkout credentials are not persisted. Tests must exist to pass.
+CTest includes `branchforge_benchmark --quick` only as a smoke test of the
+benchmark and its cross-mode equality check; CI records no timings and checks
+no performance thresholds.
 
 After every test job succeeds on `main`, source delivery creates a Git archive,
 extracts it into a clean directory, builds and tests the extracted source, and
