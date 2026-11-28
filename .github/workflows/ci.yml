@@ -49,6 +49,11 @@ jobs:
         run: cmake --build build --parallel 2
       - name: Test
         run: ctest --test-dir build --output-on-failure --no-tests=error
+      - name: Verify install and downstream CMake consumer
+        if: matrix.mode == 'Release'
+        run: >-
+          python3 scripts/check_install.py --workdir install-check
+          --compiler "${{ matrix.compiler }}" --cxx-flags="${{ matrix.flags }}"
   source-delivery:
     name: Test and deliver source archive
     needs: test
