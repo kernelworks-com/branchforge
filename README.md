@@ -71,7 +71,7 @@ ctest --test-dir build --output-on-failure --no-tests=error
 
 Tests cover branch independence, state/logit equivalence, stale handles, ownership
 transfer, allocation failures, and concurrent mutation. Build automation is
-described in [CI details](.github/README.md).
+described in [CI details](.github/CI.md).
 
 [Open an issue](https://github.com/kernelworks-com/branchforge/issues) with a small
 example and the expected versus actual branch behavior. Include tool versions for
