@@ -30,6 +30,10 @@ if(BUILD_TESTING)
   add_executable(branchforge_tests tests/runtime_tests.cpp)
   target_link_libraries(branchforge_tests PRIVATE branchforge Threads::Threads)
   add_test(NAME branchforge_tests COMMAND branchforge_tests)
+
+  add_executable(branchforge_storage_tests tests/storage_tests.cpp)
+  target_link_libraries(branchforge_storage_tests PRIVATE branchforge Threads::Threads)
+  add_test(NAME branchforge_storage_tests COMMAND branchforge_storage_tests)
 endif()
 
 install(TARGETS branchforge

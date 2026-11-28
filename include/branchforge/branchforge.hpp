@@ -81,6 +81,14 @@ const Error& Result<T>::error() const {
 
 enum class BranchDecision { Keep, Discard };
 
+// How branch state is stored. EagerCopy gives every snapshot and branch its own
+// copy of every component and is the correctness baseline. Shared lets
+// snapshots and branches share immutable attention pages and recurrent state,
+// copying only when a branch first mutates shared data. Both modes expose the
+// same StateView, logits, errors, and handle behavior; only the storage cost
+// reported by Runtime::memory_stats() differs.
+enum class StorageMode { EagerCopy, Shared };
+
 struct Config {
   // The reference model consumes token IDs in [0, vocabulary_size).
   std::uint32_t vocabulary_size = 32;
@@ -92,6 +100,13 @@ struct Config {
   // Optional deterministic controls for semantic tests. Production callers
   // should leave this empty; the controls do not change model semantics.
   std::shared_ptr<class TestHooks> test_hooks;
+  StorageMode storage_mode = StorageMode::Shared;
+  // Attention history is stored in fixed-size pages of this many tokens.
+  std::size_t attention_page_tokens = 16;
+  // Upper bound on live attention-page and recurrent-buffer bytes; 0 means
+  // unlimited. An operation that would exceed it fails with
+  // ResourceExhausted and leaves existing state unchanged.
+  std::uint64_t max_live_state_bytes = 0;
 };
 
 // Deterministic controls used by the reference-runtime tests. They make
@@ -123,6 +138,27 @@ struct StateView {
   std::vector<TokenId> attention_tokens;
   std::vector<std::int64_t> recurrent_state;
   std::uint64_t rng_state = 0;
+};
+
+// Storage accounting for one runtime. Live figures count each physical page or
+// buffer once, however many snapshots and branches reference it. Page bytes
+// are the full page capacity. Handle and page-table metadata is not counted.
+struct MemoryStats {
+  std::uint64_t live_attention_pages = 0;
+  std::uint64_t live_attention_bytes = 0;
+  std::uint64_t live_recurrent_buffers = 0;
+  std::uint64_t live_recurrent_bytes = 0;
+  // Live bytes referenced by more than one snapshot or branch state.
+  std::uint64_t shared_bytes = 0;
+  // Cumulative bytes copied by completed operations: eager copies made by
+  // fork and (in EagerCopy mode) KEEP, and copies made when a branch first
+  // mutates a shared partially filled page or shared recurrent state.
+  std::uint64_t fork_copied_bytes = 0;
+  std::uint64_t keep_copied_bytes = 0;
+  std::uint64_t mutation_copied_bytes = 0;
+  // Cumulative page and buffer allocations and frees.
+  std::uint64_t allocations = 0;
+  std::uint64_t frees = 0;
 };
 
 struct AdvanceResult {
@@ -214,7 +250,10 @@ class Runtime {
   // state. Snapshots are immutable and may be copied to retain ownership.
   [[nodiscard]] Result<Snapshot> root_snapshot() const;
 
-  // fork eagerly copies every component of the supplied immutable snapshot.
+  // fork creates a branch at the snapshot's boundary. In EagerCopy mode it
+  // copies every component; in Shared mode it shares them and the branch's
+  // first mutation pays for copying the recurrent state and any shared
+  // partially filled attention page.
   [[nodiscard]] Result<Branch> fork(const Snapshot& snapshot) const;
 
   // Consumes exactly the supplied token IDs. An empty sequence is legal and
@@ -232,6 +271,10 @@ class Runtime {
 
   [[nodiscard]] Result<StateView> inspect(const Snapshot& snapshot) const;
   [[nodiscard]] Result<StateView> inspect(const Branch& branch) const;
+
+  // Current storage accounting. Physical pages and buffers are reclaimed once
+  // no snapshot, branch, or in-progress operation references them.
+  [[nodiscard]] MemoryStats memory_stats() const;
 
  private:
   explicit Runtime(std::shared_ptr<RuntimeContext> context);
