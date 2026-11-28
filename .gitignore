@@ -1,11 +1,9 @@
-# Local planning and assistant instructions: never publish.
+# Local notes and private working files: never publish.
 [Aa][Gg][Ee][Nn][Tt].[Mm][Dd]
 [Aa][Gg][Ee][Nn][Tt][Ss].[Mm][Dd]
 [Aa][Gg][Ee][Nn][Tt][Ss].override.[Mm][Dd]
 [Pp][Ll][Aa][Nn].[Mm][Dd]
 .private/
-.codex/
-.claude/
 work/
 .env
 .env.*
@@ -27,3 +25,7 @@ checkpoints/
 *.prof
 *.nsys-rep
 *.ncu-rep
+
+# Hidden tool and editor directories, except the ones this repository uses.
+.*/
+!.github/
