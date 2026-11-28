@@ -83,3 +83,23 @@ install(FILES
 install(TARGETS branchforge_demo RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES LICENSE README.md CHANGELOG.md DESTINATION ${CMAKE_INSTALL_DOCDIR})
 install(DIRECTORY docs/ DESTINATION ${CMAKE_INSTALL_DOCDIR}/docs)
+
+# CPU benchmark of storage and lifecycle cost; built but not installed.
+option(BRANCHFORGE_BUILD_BENCHMARKS "Build the branchforge_benchmark executable" ON)
+if(BRANCHFORGE_BUILD_BENCHMARKS)
+  add_executable(branchforge_benchmark benchmarks/branch_benchmark.cpp)
+  target_link_libraries(branchforge_benchmark PRIVATE branchforge)
+  target_compile_definitions(branchforge_benchmark PRIVATE
+    BRANCHFORGE_BENCHMARK_BUILD_TYPE="$<IF:$<CONFIG:>,none,$<CONFIG>>"
+  )
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(branchforge_benchmark PRIVATE -Wall -Wextra -Wpedantic)
+  elseif(MSVC)
+    target_compile_options(branchforge_benchmark PRIVATE /W4)
+  endif()
+  if(BUILD_TESTING)
+    # Smoke test only: checks that the run completes and that both storage
+    # modes give identical results. No timing is checked.
+    add_test(NAME branchforge_benchmark_smoke COMMAND branchforge_benchmark --quick)
+  endif()
+endif()
