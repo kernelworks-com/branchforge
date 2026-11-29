@@ -56,6 +56,9 @@ cumulative allocations and frees. Handle and page-table metadata is not counted.
 A page or buffer is freed when no snapshot, branch, or in-progress advance
 references it; releasing a parent snapshot leaves pages its children still use
 alive. After every snapshot and branch is released, live counts return to zero.
+`MemoryStats::engine_state_bytes` is a figure reported by a model engine for
+its live states, not storage owned by Branchforge; it is always 0 for the
+reference model.
 
 `Config::max_live_state_bytes` (0 means unlimited) caps live page and buffer
 bytes. An operation that would exceed it returns `ResourceExhausted` and leaves
@@ -78,6 +81,16 @@ The reference toy model accepts token IDs from `0` through
 `vocabulary_size - 1`. Its `StateView` is available for deterministic tests and
 examples; it is not a representation of a production model's internal state.
 
+## llama.cpp backend
+
+An optional, experimental backend runs the same API on llama.cpp:
+`create_llama_cpp_runtime(LlamaCppConfig)` in `branchforge/llama_cpp.hpp`
+returns a `Runtime` whose snapshots and branches hold llama.cpp sequence
+state. It is built only with `-DBRANCHFORGE_BACKEND_LLAMA_CPP=ON`, is CPU only,
+and is not installed. Its numerical contract, capacity limits, extra
+`ResourceExhausted` cases and what it delegates to the engine are described in
+[the llama.cpp backend page](LLAMA_CPP.md).
+
 ## Scope and limitations
 
 This milestone is intentionally synchronous. A branch mutation uses a
@@ -85,8 +98,8 @@ try-locked branch guard and reports `Busy` if another mutation is in progress,
 but there are no asynchronous operation handles, cancellation, device leases,
 waiting backpressure, or device memory yet; a discard during an advance still
 returns `Busy`. Finer-grained recurrent deltas, sliding-window components,
-checkpoint/replay, eviction policies, real-model benchmarks, and a real model
-adapter remain future work.
+checkpoint/replay, eviction policies, real-model benchmarks, packaging of the
+llama.cpp adapter, and GPU backends remain future work.
 
 Model and adapter compatibility is represented by each runtime's context
 ownership; snapshots cannot be used with another runtime. Sampling stream

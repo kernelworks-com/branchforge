@@ -16,6 +16,10 @@ using TokenId = std::uint32_t;
 
 struct RuntimeContext;
 
+namespace detail {
+struct RuntimeFactory;
+}  // namespace detail
+
 enum class ErrorCode {
   InvalidArgument,
   InvalidHandle,
@@ -159,6 +163,11 @@ struct MemoryStats {
   // Cumulative page and buffer allocations and frees.
   std::uint64_t allocations = 0;
   std::uint64_t frees = 0;
+  // Bytes the model engine reports for the state of every live snapshot and
+  // branch. This is an engine figure, not storage owned by Branchforge, and
+  // none of the fields above include it. Always 0 for the built-in reference
+  // model; see docs/LLAMA_CPP.md for the llama.cpp backend.
+  std::uint64_t engine_state_bytes = 0;
 };
 
 struct AdvanceResult {
@@ -277,6 +286,8 @@ class Runtime {
   [[nodiscard]] MemoryStats memory_stats() const;
 
  private:
+  friend struct detail::RuntimeFactory;
+
   explicit Runtime(std::shared_ptr<RuntimeContext> context);
 
   std::shared_ptr<RuntimeContext> context_;

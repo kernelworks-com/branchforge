@@ -1,5 +1,7 @@
 #include "branchforge/branchforge.hpp"
 
+#include "backend.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -171,13 +173,16 @@ struct RecurrentBuffer final : StorageBlock {
 
 }  // namespace detail
 
-// All components of one consistent token boundary. The attention history has
-// exactly `position` tokens spread over ceil(position / page size) pages.
+// All components of one consistent token boundary. For the reference model
+// the attention history has exactly `position` tokens spread over
+// ceil(position / page size) pages. A runtime with a model backend uses only
+// `position` and `backend`, which holds the engine's state.
 struct Snapshot::State {
   std::uint64_t position = 0;
   std::vector<std::shared_ptr<detail::TokenPage>> pages;
   std::shared_ptr<detail::RecurrentBuffer> recurrent;
   std::uint64_t rng_state = 0;
+  std::shared_ptr<detail::BackendState> backend;
 };
 
 struct TestHooks::State {
@@ -279,11 +284,16 @@ struct RuntimeContext {
     std::uint64_t next_free = kNoBranchSlot;
   };
 
-  explicit RuntimeContext(Config config_value)
-      : config(std::move(config_value)), ledger(config.max_live_state_bytes) {}
+  explicit RuntimeContext(Config config_value,
+                          std::shared_ptr<detail::Backend> backend_value = {})
+      : config(std::move(config_value)),
+        ledger(config.max_live_state_bytes),
+        backend(std::move(backend_value)) {}
 
   Config config;
   detail::StorageLedger ledger;
+  // Null for the built-in reference model.
+  std::shared_ptr<detail::Backend> backend;
   mutable std::mutex registry_mutex;
   std::vector<BranchSlot> branch_slots;
   std::uint64_t free_branch_head = kNoBranchSlot;
@@ -589,6 +599,15 @@ Result<Snapshot> Runtime::root_snapshot() const {
     id = context_->next_snapshot_id++;
   }
   try {
+    if (context_->backend) {
+      auto backend_state = context_->backend->make_root();
+      if (!backend_state) {
+        return backend_state.error();
+      }
+      auto state = std::make_shared<Snapshot::State>();
+      state->backend = std::move(backend_state).value();
+      return Snapshot(std::move(state), context_, id);
+    }
     return Snapshot(make_root_state(*context_), context_, id);
   } catch (const detail::BudgetExhausted&) {
     return make_error(ErrorCode::ResourceExhausted,
@@ -628,7 +647,14 @@ Result<Branch> Runtime::fork(const Snapshot& snapshot) const {
   Snapshot::State initial_state;
   std::uint64_t copied_bytes = 0;
   try {
-    if (context_->config.storage_mode == StorageMode::EagerCopy) {
+    if (context_->backend) {
+      auto backend_state = context_->backend->fork(*snapshot.state_->backend);
+      if (!backend_state) {
+        return backend_state.error();
+      }
+      initial_state.position = snapshot.state_->position;
+      initial_state.backend = std::move(backend_state).value();
+    } else if (context_->config.storage_mode == StorageMode::EagerCopy) {
       initial_state = deep_copy(*context_, *snapshot.state_, copied_bytes);
     } else {
       initial_state = *snapshot.state_;
@@ -769,6 +795,23 @@ Result<AdvanceResult> Runtime::advance(Branch& branch,
   try {
     if (context_->config.test_hooks) {
       context_->config.test_hooks->wait_at_advance_gate();
+    }
+    if (context_->backend) {
+      // The backend stages the new state itself and changes the branch only
+      // on success; see Backend::advance.
+      detail::AdvanceFailurePoint fail;
+      if (const auto& hooks = context_->config.test_hooks) {
+        fail = [hooks](std::size_t token_count) {
+          return hooks->fail_after_token_count(token_count);
+        };
+      }
+      auto result = context_->backend->advance(*control->state.backend,
+                                               token_ids, fail);
+      if (result) {
+        control->state.position = result.value().position;
+      }
+      finish();
+      return result;
     }
     Snapshot::State& published = control->state;
     const std::size_t page_tokens = context_->config.attention_page_tokens;
@@ -1002,6 +1045,9 @@ Result<StateView> Runtime::inspect(const Snapshot& snapshot) const {
     return make_error(ErrorCode::WrongRuntime,
                       "snapshot belongs to a different runtime");
   }
+  if (context_->backend) {
+    return context_->backend->view(*snapshot.state_->backend);
+  }
   return view_of(*snapshot.state_, context_->config.attention_page_tokens);
 }
 
@@ -1035,6 +1081,9 @@ Result<StateView> Runtime::inspect(const Branch& branch) const {
   if (control->status != Branch::Control::Status::Ready) {
     return make_error(ErrorCode::Busy, "branch is not at a readable boundary");
   }
+  if (context_->backend) {
+    return context_->backend->view(*control->state.backend);
+  }
   return view_of(control->state, context_->config.attention_page_tokens);
 }
 
@@ -1042,7 +1091,34 @@ MemoryStats Runtime::memory_stats() const {
   if (!context_) {
     return MemoryStats{};
   }
-  return context_->ledger.stats();
+  MemoryStats stats = context_->ledger.stats();
+  if (context_->backend) {
+    stats.engine_state_bytes = context_->backend->engine_state_bytes();
+  }
+  return stats;
+}
+
+Result<Runtime> detail::RuntimeFactory::create(
+    Config config,
+    std::shared_ptr<Backend> backend) {
+  if (!backend) {
+    return make_error(ErrorCode::InvalidArgument, "backend must not be null");
+  }
+  // A backend runtime keeps its state in the engine. Shared mode makes KEEP
+  // hand the branch's state to the snapshot without a reference-model copy.
+  config.storage_mode = StorageMode::Shared;
+  config.max_live_state_bytes = 0;
+  std::string reason;
+  if (!valid_config(config, &reason)) {
+    return make_error(ErrorCode::InvalidArgument, std::move(reason));
+  }
+  try {
+    return Runtime(
+        std::make_shared<RuntimeContext>(std::move(config), std::move(backend)));
+  } catch (const std::bad_alloc&) {
+    return make_error(ErrorCode::ResourceExhausted,
+                      "unable to allocate runtime context");
+  }
 }
 
 }  // namespace branchforge
