@@ -150,7 +150,9 @@ a re-fork of a retained snapshot after its children advanced, a slot reused
 after DISCARD, KEEP then fork, a chunked 600-token advance, and the state after
 rejected and failed advances, with both `unified_cache` values. Control checks
 confirm that a different continuation and a changed shared-prefix token change
-the logits.
+the logits. A further test advances four branches from four threads while
+every state slot is in use and requires every advance to succeed; it compares
+logits bit for bit only with `unified_cache = false`.
 
 Exception: with `unified_cache = true`, bit-identity holds only while a
 state's cells are in position order in the shared cache. After other states
@@ -172,10 +174,10 @@ One run, Apple M2 Pro (10 cores), macOS 26.3.1, Apple Clang 17.0.0, CMake
 4.4.5, Release, llama.cpp `b12844`, the generated test model:
 
 - A clean build of all targets with the option ON (llama.cpp from a local
-  checkout, 8 parallel jobs) took 49 s.
-- `branchforge_llama_cpp_tests`: all checks passed in 2.2 s under CTest. The
+  checkout, 8 parallel jobs) took 60 s.
+- `branchforge_llama_cpp_tests`: all checks passed in 3.2 s under CTest. The
   same test passed in a Debug build with address and undefined-behavior
-  sanitizers in 127 s.
+  sanitizers in 135 s.
 - Unified-cache randomized lifecycle: 181 of 244 advances bit-identical to the
   reference, largest absolute logit difference 1.49e-7. With per-sequence
   caches all advances were bit-identical.

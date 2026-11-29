@@ -7,8 +7,9 @@ continuations from the same snapshot, feed them different tokens, and retain or
 discard each branch without changing the original state.
 
 It is for inference engineers exploring search, branching, and state ownership.
-**The current implementation is an experimental CPU toy backend.** You can test
-branch behavior today; running a real language model requires a future backend.
+**The default build is an experimental CPU toy backend.** You can test branch
+behavior today. An optional llama.cpp backend can load a GGUF model, but it has
+only been tested with a small random-weight test model.
 
 ## Try it
 
@@ -62,8 +63,8 @@ shows error handling, branching, inspection, and cleanup. See the
 - A `Busy` result when another mutation holds the branch, plus automatic cleanup.
 - An optional, experimental CPU-only [llama.cpp backend](docs/LLAMA_CPP.md), built from source and tested with a small random-weight model.
 
-A sampler, async operations, cancellation, and GPU/real-model backends are future
-work. Branches do not merge, and application side effects are outside the
+A sampler, async operations, cancellation, GPU backends, and validation with
+real models are future work. Branches do not merge, and application side effects are outside the
 snapshot. The [CPU benchmark](docs/BENCHMARKS.md) measures only the toy runtime's
 storage and lifecycle cost; no performance advantage is claimed for real models.
 
