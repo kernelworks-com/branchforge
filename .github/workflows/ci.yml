@@ -13,7 +13,7 @@ jobs:
   test:
     name: ${{ matrix.os }} / ${{ matrix.compiler }} / ${{ matrix.mode }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -22,14 +22,17 @@ jobs:
             compiler: g++-13
             mode: Release
             flags: -Wall -Wextra -Wpedantic -Werror
+            llama: true
           - os: ubuntu-24.04
             compiler: clang++-18
             mode: Debug
             flags: -Wall -Wextra -Wpedantic -Werror -fsanitize=address,undefined -fno-omit-frame-pointer
+            llama: false
           - os: macos-15
             compiler: clang++
             mode: Release
             flags: -Wall -Wextra -Wpedantic -Werror
+            llama: true
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -54,6 +57,33 @@ jobs:
         run: >-
           python3 scripts/check_install.py --workdir install-check
           --compiler "${{ matrix.compiler }}" --cxx-flags="${{ matrix.flags }}"
+      # Optional llama.cpp backend: a second build tree with the option ON.
+      # A shallow fetch of the pinned commit replaces FetchContent's full clone.
+      - name: Fetch pinned llama.cpp
+        if: matrix.llama
+        run: |
+          sha=$(sed -n 's/^  GIT_TAG \([0-9a-f]\{40\}\)$/\1/p' cmake/BranchforgeLlamaCpp.cmake)
+          test -n "$sha"
+          git init -q "$RUNNER_TEMP/llama.cpp"
+          git -C "$RUNNER_TEMP/llama.cpp" fetch -q --depth 1 https://github.com/ggml-org/llama.cpp.git "$sha"
+          git -C "$RUNNER_TEMP/llama.cpp" checkout -q FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/llama.cpp" rev-parse HEAD)" = "$sha"
+      - name: Configure with the llama.cpp backend
+        if: matrix.llama
+        run: >-
+          cmake -S . -B build-llama
+          -DCMAKE_BUILD_TYPE=${{ matrix.mode }}
+          -DCMAKE_CXX_COMPILER=${{ matrix.compiler }}
+          -DCMAKE_CXX_FLAGS="${{ matrix.flags }}"
+          -DBUILD_TESTING=ON
+          -DBRANCHFORGE_BACKEND_LLAMA_CPP=ON
+          -DFETCHCONTENT_SOURCE_DIR_LLAMA_CPP="$RUNNER_TEMP/llama.cpp"
+      - name: Build with the llama.cpp backend
+        if: matrix.llama
+        run: cmake --build build-llama --parallel 3
+      - name: Test with the llama.cpp backend
+        if: matrix.llama
+        run: ctest --test-dir build-llama --output-on-failure --no-tests=error
   source-delivery:
     name: Test and deliver source archive
     needs: test
