@@ -230,7 +230,7 @@ void test_controls() {
   Tokens changed_prefix = prefix;
   changed_prefix[2] = changed_prefix[2] == 5 ? 6 : 5;
 
-  const Logits& base = replay_last({prefix, c});
+  const Logits base = replay_last({prefix, c});
   const double continuation = max_abs_diff(base, replay_last({prefix, d}));
   const double shared_prefix = max_abs_diff(base, replay_last({changed_prefix, c}));
   std::cout << "controls (" << (g_unified ? "unified" : "per-sequence")
@@ -425,7 +425,7 @@ void test_randomized_lifecycle(std::uint64_t seed) {
           make_tokens(random(), 1 + pick(std::min<std::size_t>(6, kMaxPosition - position)));
       Logits logits = advance(runtime, branch.handle, tokens, where + ": advance");
       branch.schedule.push_back(tokens);
-      const Logits& expected = replay_last(branch.schedule);
+      const Logits expected = replay_last(branch.schedule);
       if (g_unified) {
         const double diff = max_abs_diff(logits, expected);
         ++g_unified_checks;
