@@ -16,9 +16,11 @@ package accepts only requests for the same major and minor version.
   `b12844`) and built CPU only. Snapshots and branches map to llama.cpp
   sequences; `advance` stays atomic by advancing a scratch copy. Tests
   compare branched continuations bit for bit with straight-line runs of the
-  same call schedule on a random-weight model generated at build time; the
-  unified-cache randomized test uses a tolerance. Not installed or exported
-  yet. See `docs/LLAMA_CPP.md`.
+  same call schedule on a random-weight model generated at build time.
+  Per-sequence caches are the default and the only mode covered by the
+  numerical contract: `unified_cache = true` returned different logits on a
+  real model after repeated fork and release, cause not yet identified. Not
+  installed or exported yet. See `docs/LLAMA_CPP.md`.
 - `MemoryStats::engine_state_bytes`: engine-reported bytes of live state; 0
   for the reference model.
 - CI builds and tests the llama.cpp backend on the GCC Release and macOS

@@ -20,13 +20,16 @@ struct LlamaCppConfig {
   // Maximum number of live snapshot states plus live branches. Copies of one
   // Snapshot handle count once. fork and root_snapshot fail with
   // ResourceExhausted when the limit is reached.
-  std::uint32_t max_states = 64;
+  std::uint32_t max_states = 8;
   // Threads used by the engine for every call.
   int threads = 1;
-  // llama.cpp's kv_unified setting: true keeps one attention cache of
-  // context_tokens cells shared by all states, false gives every engine
-  // sequence its own cache of context_tokens cells.
-  bool unified_cache = true;
+  // llama.cpp's kv_unified setting. false (the default) gives every engine
+  // sequence its own attention cache of context_tokens cells, so the context
+  // reserves context_tokens x (max_states + 1) cells. true keeps one cache of
+  // context_tokens cells shared by all states: far less memory, but it has
+  // returned different logits on a real model after states were forked and
+  // released repeatedly. Read docs/LLAMA_CPP.md before enabling it.
+  bool unified_cache = false;
 };
 
 // Loads the model and creates a runtime whose snapshots and branches hold

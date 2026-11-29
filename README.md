@@ -8,8 +8,9 @@ discard each branch without changing the original state.
 
 It is for inference engineers exploring search, branching, and state ownership.
 **The default build is an experimental CPU toy backend.** You can test branch
-behavior today. An optional llama.cpp backend can load a GGUF model, but it has
-only been tested with a small random-weight test model.
+behavior today. An optional llama.cpp backend can load a GGUF model; it is
+tested in CI with a small random-weight model and has had one local run with a
+real 350M-parameter model.
 
 ## Try it
 
