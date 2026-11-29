@@ -691,6 +691,68 @@ void test_configuration_errors() {
 
 }  // namespace
 
+// Every state slot is in use and every state owns its own engine sequence
+// (four advancing branches and one kept snapshot), so only the reserved
+// scratch sequence is free. Concurrent advances on different branches must
+// each find it free again: none may fail.
+void test_concurrent_advances_with_all_slots_in_use() {
+  constexpr std::size_t kThreads = 4;
+  constexpr std::size_t kSteps = 40;
+  Runtime runtime = make_runtime(kThreads + 1);
+  std::vector<Branch> branches;
+  std::vector<Schedule> schedules(kThreads);
+  Snapshot kept;
+  {
+    Snapshot root = take(runtime.root_snapshot(), "root");
+    for (std::size_t index = 0; index < kThreads; ++index) {
+      branches.push_back(take(runtime.fork(root), "fork"));
+    }
+  }
+  // Branch 0 becomes a kept snapshot with its own sequence, then continues
+  // from a fork of it.
+  schedules[0].push_back(Tokens{5});
+  advance(runtime, branches[0], schedules[0][0], "first token");
+  kept = keep(runtime, branches[0]);
+  branches[0] = take(runtime.fork(kept), "fork of kept");
+  require_error(runtime.root_snapshot(), ErrorCode::ResourceExhausted,
+                "all slots in use");
+  for (std::size_t index = 0; index < kThreads; ++index) {
+    for (const TokenId token : make_tokens(300 + index, kSteps)) {
+      schedules[index].push_back(Tokens{token});
+    }
+  }
+  const std::size_t first_concurrent_call = 1;
+  std::vector<std::string> failures(kThreads);
+  std::vector<Logits> last(kThreads);
+  std::vector<std::thread> threads;
+  for (std::size_t index = 0; index < kThreads; ++index) {
+    threads.emplace_back([&, index] {
+      for (std::size_t step = index == 0 ? first_concurrent_call : 0;
+           step < schedules[index].size(); ++step) {
+        auto result = runtime.advance(branches[index], schedules[index][step]);
+        if (!result) {
+          failures[index] = result.error().message;
+          return;
+        }
+        last[index] = std::move(result.value().logits);
+      }
+    });
+  }
+  for (auto& thread : threads) {
+    thread.join();
+  }
+  for (std::size_t index = 0; index < kThreads; ++index) {
+    require(failures[index].empty(),
+            "concurrent advance failed: " + failures[index]);
+    require_history(runtime, branches[index], concat(schedules[index]),
+                    "concurrent branch");
+    if (!g_unified) {
+      require_same(last[index], replay_last(schedules[index]),
+                   "concurrent branch");
+    }
+  }
+}
+
 int main(int argc, char** argv) {
   if (argc != 2) {
     std::cerr << "usage: branchforge_llama_cpp_tests <model.gguf>\n";
@@ -728,6 +790,7 @@ int main(int argc, char** argv) {
       test_engine_state_bytes();
       test_cross_runtime_and_handles();
       test_busy();
+      test_concurrent_advances_with_all_slots_in_use();
       test_configuration_errors();
     } catch (const std::exception& exception) {
       std::cerr << "branchforge_llama_cpp_tests (" << mode

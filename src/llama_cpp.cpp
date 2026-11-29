@@ -60,43 +60,29 @@ class Engine {
   // live states never hold more than max_states distinct sequences, so one id
   // is always free for the scratch sequence of an advance.
   std::vector<llama_seq_id> free_sequences;
-  std::vector<bool> sequence_live;
+  // Number of states holding each published sequence. A published sequence
+  // holds a completed boundary and is never modified; states at the same
+  // boundary (a snapshot and the branches forked from it that have not
+  // advanced) share it. Counts change only under `mutex`, together with
+  // live_states, so the free-id guarantee above holds at every lock release.
+  std::vector<std::uint32_t> sequence_refs;
 
   // Removes every cell of `id` and returns the id. Caller holds `mutex`.
   void release_sequence_locked(llama_seq_id id) noexcept {
     llama_memory_seq_rm(memory, id, -1, -1);
-    sequence_live[static_cast<std::size_t>(id)] = false;
+    sequence_refs[static_cast<std::size_t>(id)] = 0;
     free_sequences.push_back(id);  // capacity reserved at creation
   }
-};
 
-// One engine sequence holding a completed boundary. States at the same
-// boundary (a snapshot and the branches forked from it that have not
-// advanced) share it; it is never modified after publication.
-class Sequence {
- public:
-  explicit Sequence(std::shared_ptr<Engine> engine)
-      : engine_(std::move(engine)) {}
-  Sequence(const Sequence&) = delete;
-  Sequence& operator=(const Sequence&) = delete;
-  ~Sequence() {
-    if (id_ < 0) {
-      return;
+  void ref_sequence_locked(llama_seq_id id) noexcept {
+    ++sequence_refs[static_cast<std::size_t>(id)];
+  }
+
+  void unref_sequence_locked(llama_seq_id id) noexcept {
+    if (--sequence_refs[static_cast<std::size_t>(id)] == 0) {
+      release_sequence_locked(id);
     }
-    std::lock_guard lock(engine_->mutex);
-    engine_->release_sequence_locked(id_);
   }
-
-  [[nodiscard]] llama_seq_id id() const noexcept { return id_; }
-  // Takes ownership of a sequence id. Caller holds the engine mutex.
-  void adopt_locked(llama_seq_id id) noexcept {
-    id_ = id;
-    engine_->sequence_live[static_cast<std::size_t>(id)] = true;
-  }
-
- private:
-  std::shared_ptr<Engine> engine_;
-  llama_seq_id id_ = -1;
 };
 
 class LlamaState final : public detail::BackendState {
@@ -104,9 +90,12 @@ class LlamaState final : public detail::BackendState {
   explicit LlamaState(std::shared_ptr<Engine> engine)
       : engine_(std::move(engine)) {}
   ~LlamaState() override {
+    std::lock_guard lock(engine_->mutex);
     if (counted_) {
-      std::lock_guard lock(engine_->mutex);
       --engine_->live_states;
+    }
+    if (sequence >= 0) {
+      engine_->unref_sequence_locked(sequence);
     }
   }
 
@@ -120,11 +109,18 @@ class LlamaState final : public detail::BackendState {
     return true;
   }
 
-  // Null at position zero, where the engine holds nothing for the state.
-  std::shared_ptr<Sequence> sequence;
-  std::vector<TokenId> tokens;
-  // Logits after the last token; empty at position zero.
-  std::vector<float> logits;
+  // Published engine sequence of this state's boundary; -1 at position zero,
+  // where the engine holds nothing for the state. Changed only under the
+  // engine mutex.
+  llama_seq_id sequence = -1;
+  // Token history and the logits after its last token. Both are immutable
+  // once published and shared with forks; null at position zero.
+  std::shared_ptr<const std::vector<TokenId>> tokens;
+  std::shared_ptr<const std::vector<float>> logits;
+
+  [[nodiscard]] std::uint64_t position() const noexcept {
+    return tokens ? tokens->size() : 0;
+  }
 
  private:
   std::shared_ptr<Engine> engine_;
@@ -157,6 +153,9 @@ class LlamaBackend final : public detail::Backend {
     }
     // The branch shares the snapshot's sequence until its first advance.
     state->sequence = source.sequence;
+    if (state->sequence >= 0) {
+      engine_->ref_sequence_locked(state->sequence);
+    }
     return std::shared_ptr<detail::BackendState>(std::move(state));
   }
 
@@ -167,16 +166,18 @@ class LlamaBackend final : public detail::Backend {
   StateView view(const detail::BackendState& state_ref) const override {
     const auto& state = static_cast<const LlamaState&>(state_ref);
     StateView view;
-    view.position = state.tokens.size();
-    view.attention_tokens = state.tokens;
+    view.position = state.position();
+    if (state.tokens) {
+      view.attention_tokens = *state.tokens;
+    }
     return view;
   }
 
   std::uint64_t engine_state_bytes() const override {
     std::lock_guard lock(engine_->mutex);
     std::uint64_t total = 0;
-    for (std::size_t id = 0; id < engine_->sequence_live.size(); ++id) {
-      if (engine_->sequence_live[id]) {
+    for (std::size_t id = 0; id < engine_->sequence_refs.size(); ++id) {
+      if (engine_->sequence_refs[id] > 0) {
         total += llama_state_seq_get_size(engine_->context,
                                           static_cast<llama_seq_id>(id));
       }
@@ -204,24 +205,25 @@ Result<AdvanceResult> LlamaBackend::advance(
     std::span<const TokenId> tokens,
     const detail::AdvanceFailurePoint& fail) {
   auto& state = static_cast<LlamaState&>(state_ref);
-  const std::uint64_t start = state.tokens.size();
+  const std::uint64_t start = state.position();
   if (tokens.empty()) {
-    return AdvanceResult{start, state.logits};
+    return AdvanceResult{
+        start, state.logits ? *state.logits : std::vector<float>{}};
   }
 
   // Allocate everything publication needs before touching the engine.
-  std::vector<TokenId> new_tokens;
-  new_tokens.reserve(state.tokens.size() + tokens.size());
-  new_tokens.insert(new_tokens.end(), state.tokens.begin(), state.tokens.end());
-  new_tokens.insert(new_tokens.end(), tokens.begin(), tokens.end());
-  std::vector<float> new_logits(engine_->vocabulary_size);
+  auto new_tokens = std::make_shared<std::vector<TokenId>>();
+  new_tokens->reserve(start + tokens.size());
+  if (state.tokens) {
+    new_tokens->insert(new_tokens->end(), state.tokens->begin(),
+                       state.tokens->end());
+  }
+  new_tokens->insert(new_tokens->end(), tokens.begin(), tokens.end());
+  auto new_logits =
+      std::make_shared<std::vector<float>>(engine_->vocabulary_size);
   AdvanceResult result{start + tokens.size(), {}};
   result.logits.resize(engine_->vocabulary_size);
-  auto scratch = std::make_shared<Sequence>(engine_);
 
-  // Declared before the lock so the replaced sequence is released after the
-  // engine mutex is unlocked.
-  std::shared_ptr<Sequence> retired;
   std::lock_guard lock(engine_->mutex);
   if (engine_->free_sequences.empty()) {
     return make_error(ErrorCode::InternalFailure,
@@ -235,8 +237,8 @@ Result<AdvanceResult> LlamaBackend::advance(
   };
 
   try {
-    if (state.sequence) {
-      llama_memory_seq_cp(engine_->memory, state.sequence->id(), id, -1, -1);
+    if (state.sequence >= 0) {
+      llama_memory_seq_cp(engine_->memory, state.sequence, id, -1, -1);
     }
     std::size_t applied = 0;
     std::int32_t last_index = -1;
@@ -287,7 +289,7 @@ Result<AdvanceResult> LlamaBackend::advance(
     if (logits == nullptr) {
       return reject(ErrorCode::InternalFailure, "llama.cpp returned no logits");
     }
-    std::copy_n(logits, engine_->vocabulary_size, new_logits.begin());
+    std::copy_n(logits, engine_->vocabulary_size, new_logits->begin());
     std::copy_n(logits, engine_->vocabulary_size, result.logits.begin());
   } catch (const std::bad_alloc&) {
     return reject(ErrorCode::ResourceExhausted,
@@ -296,12 +298,16 @@ Result<AdvanceResult> LlamaBackend::advance(
     return reject(ErrorCode::InternalFailure, "llama.cpp advance failed");
   }
 
-  // Publication cannot fail.
-  scratch->adopt_locked(id);
-  retired = std::move(state.sequence);
-  state.sequence = std::move(scratch);
-  state.tokens.swap(new_tokens);
-  state.logits.swap(new_logits);
+  // Publication cannot fail. The replaced sequence is released here, under
+  // the same lock, unless another state still shares it.
+  engine_->sequence_refs[static_cast<std::size_t>(id)] = 1;
+  const llama_seq_id replaced = state.sequence;
+  state.sequence = id;
+  if (replaced >= 0) {
+    engine_->unref_sequence_locked(replaced);
+  }
+  state.tokens = std::move(new_tokens);
+  state.logits = std::move(new_logits);
   return result;
 }
 
@@ -386,7 +392,7 @@ Result<Runtime> create_runtime(LlamaCppConfig config,
                         "unable to create the llama.cpp batch");
     }
     engine->free_sequences.reserve(sequences);
-    engine->sequence_live.assign(sequences, false);
+    engine->sequence_refs.assign(sequences, 0);
     for (std::uint32_t id = sequences; id > 0; --id) {
       engine->free_sequences.push_back(static_cast<llama_seq_id>(id - 1));
     }
