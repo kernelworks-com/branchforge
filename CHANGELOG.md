@@ -7,6 +7,23 @@ package accepts only requests for the same major and minor version.
 
 ## [Unreleased]
 
+### Added
+
+- Optional llama.cpp backend (CMake option `BRANCHFORGE_BACKEND_LLAMA_CPP`,
+  default off): `branchforge/llama_cpp.hpp` with `LlamaCppConfig` and
+  `create_llama_cpp_runtime`, in the build-tree target
+  `branchforge::llama_cpp`. llama.cpp is fetched at commit `db11654` (tag
+  `b12844`) and built CPU only. Snapshots and branches map to llama.cpp
+  sequences; `advance` stays atomic by advancing a scratch copy. Tests
+  compare branched continuations bit for bit with straight-line runs of the
+  same call schedule on a random-weight model generated at build time; the
+  unified-cache randomized test uses a tolerance. Not installed or exported
+  yet. See `docs/LLAMA_CPP.md`.
+- `MemoryStats::engine_state_bytes`: engine-reported bytes of live state; 0
+  for the reference model.
+- CI builds and tests the llama.cpp backend on the GCC Release and macOS
+  Release jobs.
+
 ## [0.1.0] - 2026-11-28
 
 First release. CPU only: the backend is a deterministic toy model used to test

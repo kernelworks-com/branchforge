@@ -60,6 +60,7 @@ shows error handling, branching, inspection, and cleanup. See the
 - Immutable snapshots, checked branch handles, and stale-handle rejection.
 - Atomic advance and KEEP failures: rejected work preserves the prior branch state.
 - A `Busy` result when another mutation holds the branch, plus automatic cleanup.
+- An optional, experimental CPU-only [llama.cpp backend](docs/LLAMA_CPP.md), built from source and tested with a small random-weight model.
 
 A sampler, async operations, cancellation, and GPU/real-model backends are future
 work. Branches do not merge, and application side effects are outside the

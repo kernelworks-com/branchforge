@@ -7,6 +7,12 @@ demonstrates it. Rows marked *code only* follow from the implementation but no
 test exercises them yet. Ownership and API notes are in the
 [technical reference](REFERENCE.md).
 
+A runtime created by the optional llama.cpp backend follows the same states,
+transitions and checks, tested in `tests/llama_cpp_tests.cpp`. It adds
+`ResourceExhausted` cases (`fork` and `root_snapshot` when every state slot
+is in use, `advance` when the unified cache is full) and reports position and
+token history only; see [the llama.cpp backend page](LLAMA_CPP.md).
+
 ## States
 
 A branch's runtime-side record is in exactly one state:
