@@ -64,9 +64,9 @@ vocabulary and `max_position` is `context_tokens`.
 |---|---|
 | `model_path` | GGUF model file. The model runs on the CPU. |
 | `context_tokens` (4096) | Token positions per snapshot or branch. |
-| `max_states` (64) | Live snapshot states plus live branches, 1 to 255. Copies of one `Snapshot` handle count once. |
+| `max_states` (8) | Live snapshot states plus live branches, 1 to 255. Copies of one `Snapshot` handle count once. |
 | `threads` (1) | Engine threads for every call. |
-| `unified_cache` (true) | llama.cpp's `kv_unified` setting; see capacity below. |
+| `unified_cache` (false) | llama.cpp's `kv_unified` setting. Leave it off unless you have read the numerical contract below. |
 
 Differences from the reference model:
 
@@ -109,14 +109,15 @@ independent; snapshots and branches of one are rejected by the other with
 The context has `max_states + 1` engine sequences: live states never hold more
 than `max_states` distinct sequences, so one is always free for an advance.
 
+- `unified_cache = false` (default): each sequence has its own cache of
+  `context_tokens` cells, so the context holds `context_tokens × (max_states +
+  1)` cells. Memory grows with both settings; lower `max_states` or
+  `context_tokens` for larger models.
 - `unified_cache = true`: one attention cache of `context_tokens` cells
   (llama.cpp rounds it up to a multiple of 256) is shared by all states.
   Shared prefixes are stored once, but the total of distinct cells across all
   live states is limited, and an advance fails with `ResourceExhausted` when
-  the cache is full.
-- `unified_cache = false`: each sequence has its own cache of
-  `context_tokens` cells, so the context holds `context_tokens × (max_states +
-  1)` cells.
+  the cache is full. This mode is not reliable; see the numerical contract.
 
 | Condition | Error |
 |---|---|
@@ -148,25 +149,43 @@ same model, configuration and advance-call schedule (the same tokens in each
 `memcmp` for sibling branches advanced in alternation, a fork depth of three,
 a re-fork of a retained snapshot after its children advanced, a slot reused
 after DISCARD, KEEP then fork, a chunked 600-token advance, and the state after
-rejected and failed advances, with both `unified_cache` values. Control checks
+rejected and failed advances. Control checks
 confirm that a different continuation and a changed shared-prefix token change
 the logits. A further test advances four branches from four threads while
-every state slot is in use and requires every advance to succeed; it compares
-logits bit for bit only with `unified_cache = false`.
+every state slot is in use and requires every advance to succeed.
 
-Exception: with `unified_cache = true`, bit-identity holds only while a
-state's cells are in position order in the shared cache. After other states
-have released cells, llama.cpp can place a branch's new tokens in cells ahead
-of its older ones, which changes the summation order inside attention. The
-randomized lifecycle test (8 seeds × 80 operations) therefore requires
-bit-identity only with `unified_cache = false` and checks the unified cache
-against a tolerance of 1e-5.
+The contract covers `unified_cache = false` only. With per-sequence caches
+every check above, the randomized lifecycle test (8 seeds × 80 operations) and
+the concurrent test were bit-identical on both models listed under
+Measurements.
 
-Not covered: different call schedules (feeding the same tokens in other
-chunks changes the summation order), more than one thread, other machines,
-compilers or llama.cpp builds, and real models. The test model only reacts to
-roughly its last 30 tokens, so the tests keep prefixes whose influence they
-rely on under 24 tokens.
+**`unified_cache = true` is outside the contract and can return different
+logits.** The targeted checks above are bit-identical with it, but the
+randomized lifecycle test is not:
+
+- Generated test model: 181 of 244 advances bit-identical, largest absolute
+  logit difference 1.49e-7. On this model, reusing freed cache cells so that a
+  sequence's cells are no longer in position order reproduces a difference of
+  that size with plain llama.cpp calls.
+- LFM2-350M: 225 of 244 advances bit-identical; the other 19 differed by up to
+  0.62 (logits of magnitude 12 to 16), and the highest-scoring token changed
+  in some of them. Plain llama.cpp calls on this model were bit-identical
+  across call chunking, one versus four threads, and out-of-order cache cells,
+  so this is not rounding. The cause has not been identified: it may lie in
+  how llama.cpp handles shared cells when sequences are copied and removed
+  repeatedly, or in how the adapter uses those calls.
+
+The test suite therefore checks the unified cache in the randomized test only
+against a tolerance of 1e-5 on the generated model, which does not detect the
+LFM2-350M behavior. Do not rely on `unified_cache = true` for results that
+must match a straight-line run.
+
+Not covered: different call schedules (on the generated model, feeding the
+same tokens in other chunks changes the logits by about 1e-7), more than one
+engine thread, other machines, compilers or llama.cpp builds, and models
+other than the two below. The generated model only reacts to roughly its last
+30 tokens, so the tests keep prefixes whose influence they rely on under 24
+tokens.
 
 ## Measurements
 
@@ -178,11 +197,20 @@ One run, Apple M2 Pro (10 cores), macOS 26.3.1, Apple Clang 17.0.0, CMake
 - `branchforge_llama_cpp_tests`: all checks passed in 3.2 s under CTest. The
   same test passed in a Debug build with address and undefined-behavior
   sanitizers in 135 s.
-- Unified-cache randomized lifecycle: 181 of 244 advances bit-identical to the
-  reference, largest absolute logit difference 1.49e-7. With per-sequence
-  caches all advances were bit-identical.
 - Controls: largest absolute logit difference 0.35 for a different
   continuation and 0.032 for a changed prefix token.
+
+One further local run on the same machine with a real model,
+`LFM2-350M-Q8_0.gguf` (379,214,784 bytes, from the `LiquidAI/LFM2-350M-GGUF`
+repository; not distributed with Branchforge and not used in CI): the same
+test program ran for 43 s with a peak resident size of about 2.0 GB
+(`context_tokens` 1024, up to 7 engine sequences). Everything passed with
+per-sequence caches; with the unified cache the randomized lifecycle test
+failed as described under the numerical contract. Controls on this model:
+14.8 for a different continuation and 3.6 for a changed prefix token. With
+the default configuration (`context_tokens` 4096, `max_states` 8,
+per-sequence caches) loading this model and advancing one branch by four
+tokens peaked at about 1.2 GB resident.
 
 No performance measurement is made, and no performance advantage over
 llama.cpp's own sequence sharing is claimed.
@@ -199,4 +227,7 @@ llama.cpp's own sequence sharing is claimed.
 - CPU only. No GPU build is supported or tested.
 - Build tree only: no install, export or package configuration yet.
 - No sampler: `advance` consumes supplied token IDs only.
-- Tested only with the generated random-weight LFM2 model.
+- Tested in CI only with the generated random-weight LFM2 model, plus the one
+  local LFM2-350M run described above.
+- `unified_cache = true` can return different logits; see the numerical
+  contract.
