@@ -197,17 +197,25 @@ An earlier version of this page said that out-of-order cells had been ruled
 out on this model; that probe did not reach a case where the rounding tips,
 and the statement was wrong.
 
-So with a quantized model the unified cache is not bit-reproducible, and the
-size of the difference is set by the model's quantization rather than by
-float rounding alone. The test suite checks the unified cache in the
-randomized test only against a tolerance of 1e-5 on the generated model,
-which has unquantized weights and does not show the LFM2-350M behavior. Do
-not rely on `unified_cache = true` for results that must match a
-straight-line run.
+A 16-bit build of the same model (`LFM2-350M-F16.gguf`) supports this: the
+same reduced case differed by 0.0054 instead of 0.295, and the same in-order
+flash versus plain comparison by 0.0064 instead of 0.475. In the full
+randomized test on that file, 181 of 244 unified-cache advances were
+bit-identical, the largest difference was 0.01, and the highest-scoring token
+never changed; with per-sequence caches everything was bit-identical. The
+differences do not fall to float rounding level, because llama.cpp also rounds
+activations to 16 bits for 16-bit weights.
 
-Not verified: an unquantized build of LFM2-350M (where the differences should
-shrink to rounding level), the other 18 differing advances, real text rather
-than random token IDs, and any machine other than the one under Measurements.
+So the unified cache is not bit-reproducible on a real model, and the size of
+the difference follows the precision of the model's weights rather than float
+rounding alone. The test suite checks the unified cache in the randomized
+test only against a tolerance of 1e-5 on the generated model, whose weights
+are 32-bit and which does not show this behavior. Do not rely on
+`unified_cache = true` for results that must match a straight-line run.
+
+Not verified: the other 18 differing advances on the 8-bit file, real text
+rather than random token IDs, quantizations other than Q8_0 and F16, and any
+machine other than the one under Measurements.
 
 Not covered: different call schedules (on the generated model, feeding the
 same tokens in other chunks changes the logits by about 1e-7), more than one
@@ -241,6 +249,12 @@ the default configuration (`context_tokens` 4096, `max_states` 8,
 per-sequence caches) loading this model and advancing one branch by four
 tokens peaked at about 1.2 GB resident.
 
+A second local run used `LFM2-350M-F16.gguf` (711,482,304 bytes, same
+repository, also not distributed or used in CI) with the same test checks:
+everything passed with per-sequence caches, peak resident size about 2.7 GB;
+the unified-cache result is given under the numerical contract. Controls:
+14.5 for a different continuation and 3.4 for a changed prefix token.
+
 No performance measurement is made, and no performance advantage over
 llama.cpp's own sequence sharing is claimed.
 
@@ -256,7 +270,7 @@ llama.cpp's own sequence sharing is claimed.
 - CPU only. No GPU build is supported or tested.
 - Build tree only: no install, export or package configuration yet.
 - No sampler: `advance` consumes supplied token IDs only.
-- Tested in CI only with the generated random-weight LFM2 model, plus the one
-  local LFM2-350M run described above.
+- Tested in CI only with the generated random-weight LFM2 model, plus the two
+  local LFM2-350M runs described above.
 - `unified_cache = true` is not bit-reproducible and can return visibly
   different logits on a quantized model; see the numerical contract.
