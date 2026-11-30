@@ -19,7 +19,9 @@ package accepts only requests for the same major and minor version.
   same call schedule on a random-weight model generated at build time.
   Per-sequence caches are the default and the only mode covered by the
   numerical contract: `unified_cache = true` returned different logits on a
-  real model after repeated fork and release, cause not yet identified. Not
+  real 8-bit model after repeated fork and release. The cause is numerical:
+  reused cache cells change the order of the attention sum, and llama.cpp's
+  8-bit rounding of activations magnifies the last-bit difference. Not
   installed or exported yet. See `docs/LLAMA_CPP.md`.
 - `MemoryStats::engine_state_bytes`: engine-reported bytes of live state; 0
   for the reference model.
