@@ -167,18 +167,47 @@ randomized lifecycle test is not:
   logit difference 1.49e-7. On this model, reusing freed cache cells so that a
   sequence's cells are no longer in position order reproduces a difference of
   that size with plain llama.cpp calls.
-- LFM2-350M: 225 of 244 advances bit-identical; the other 19 differed by up to
-  0.62 (logits of magnitude 12 to 16), and the highest-scoring token changed
-  in some of them. Plain llama.cpp calls on this model were bit-identical
-  across call chunking, one versus four threads, and out-of-order cache cells,
-  so this is not rounding. The cause has not been identified: it may lie in
-  how llama.cpp handles shared cells when sequences are copied and removed
-  repeatedly, or in how the adapter uses those calls.
+- LFM2-350M (Q8_0): 225 of 244 advances bit-identical; the other 19 differed
+  by up to 0.62 (logits of magnitude 12 to 16), and the highest-scoring token
+  changed in some of them.
 
-The test suite therefore checks the unified cache in the randomized test only
-against a tolerance of 1e-5 on the generated model, which does not detect the
-LFM2-350M behavior. Do not rely on `unified_cache = true` for results that
-must match a straight-line run.
+The differences are numerical, not a wrong state. One of the 19 cases was
+traced to its source:
+
+- It does not need Branchforge or sequence copies. One sequence in a unified
+  cache is enough: when a freed cell is reused, a later position sits at a
+  lower cell index than earlier ones, and plain llama.cpp calls then return
+  the same different logits (0.295 in the reduced case). Per-sequence caches
+  never reorder cells, which is why they stay bit-identical.
+- The stored keys and values were bit-identical per position in both layouts,
+  and the attention mask selected the same positions. Only the order of the
+  attention sum changed, which moved the first attention layer's output by
+  7.5e-9.
+- The model's weights are 8-bit (Q8_0). For such weights llama.cpp rounds the
+  input of each matrix multiplication to 8-bit blocks with a 16-bit scale. In
+  the traced case that 7.5e-9 difference changed one block's scale, the next
+  multiplication differed by 3.3e-6, and the following layers grew it to 0.03
+  in the logits at that token and 0.3 one token later.
+- For scale: on the same in-order input, llama.cpp with and without flash
+  attention differed by 0.475 on this model. With flash attention off, the
+  out-of-order layout was bit-identical to the in-order one in the one case
+  tried.
+
+An earlier version of this page said that out-of-order cells had been ruled
+out on this model; that probe did not reach a case where the rounding tips,
+and the statement was wrong.
+
+So with a quantized model the unified cache is not bit-reproducible, and the
+size of the difference is set by the model's quantization rather than by
+float rounding alone. The test suite checks the unified cache in the
+randomized test only against a tolerance of 1e-5 on the generated model,
+which has unquantized weights and does not show the LFM2-350M behavior. Do
+not rely on `unified_cache = true` for results that must match a
+straight-line run.
+
+Not verified: an unquantized build of LFM2-350M (where the differences should
+shrink to rounding level), the other 18 differing advances, real text rather
+than random token IDs, and any machine other than the one under Measurements.
 
 Not covered: different call schedules (on the generated model, feeding the
 same tokens in other chunks changes the logits by about 1e-7), more than one
@@ -229,5 +258,5 @@ llama.cpp's own sequence sharing is claimed.
 - No sampler: `advance` consumes supplied token IDs only.
 - Tested in CI only with the generated random-weight LFM2 model, plus the one
   local LFM2-350M run described above.
-- `unified_cache = true` can return different logits; see the numerical
-  contract.
+- `unified_cache = true` is not bit-reproducible and can return visibly
+  different logits on a quantized model; see the numerical contract.
