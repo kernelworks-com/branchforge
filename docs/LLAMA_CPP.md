@@ -100,7 +100,11 @@ per-sequence caches llama.cpp copies the whole cache buffer of the sequence,
 `context_tokens` cells per layer, however few of them are filled.
 
 One llama.cpp context is not thread-safe, so each runtime serializes its
-engine calls with a mutex. Separate runtimes, even on the same model file, are
+engine calls with a mutex. `advance_async` runs on the runtime's single worker
+thread and checks for cancellation after each `llama_process` chunk; a
+cancelled advance removes its scratch sequence like a failed one, so the
+branch keeps its published sequence. Work inside a chunk is not interrupted.
+Separate runtimes, even on the same model file, are
 independent; snapshots and branches of one are rejected by the other with
 `WrongRuntime`.
 
@@ -152,7 +156,13 @@ after DISCARD, KEEP then fork, a chunked 600-token advance, and the state after
 rejected and failed advances. Control checks
 confirm that a different continuation and a changed shared-prefix token change
 the logits. A further test advances four branches from four threads while
-every state slot is in use and requires every advance to succeed.
+every state slot is in use and requires every advance to succeed. The same
+`memcmp` check covers `advance_async`: its logits equal the synchronous ones,
+after a cancel before start or after the first or last chunk of a 600-token
+advance, the branch's boundary logits, token history and
+`engine_state_bytes` are unchanged; after an injected failure in an
+asynchronous advance its token history and `engine_state_bytes` are unchanged
+and no state slot is lost; in each case a retry matches the straight run.
 
 The contract covers `unified_cache = false` only. With per-sequence caches
 every check above, the randomized lifecycle test (8 seeds × 80 operations) and

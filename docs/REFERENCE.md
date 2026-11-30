@@ -81,6 +81,59 @@ The reference toy model accepts token IDs from `0` through
 `vocabulary_size - 1`. Its `StateView` is available for deterministic tests and
 examples; it is not a representation of a production model's internal state.
 
+## Asynchronous advance
+
+`Runtime::advance_async(branch, token_ids)` submits the same advance to worker
+threads owned by the runtime and returns a `Result<Operation>` at once:
+
+```cpp
+auto submitted = runtime.advance_async(branch.value(), tokens);
+if (submitted) {
+  branchforge::Operation& operation = submitted.value();
+  // operation.status(): Pending, Running, Succeeded, Failed or Cancelled
+  // operation.cancel(): request cancellation
+  auto result = operation.wait();  // Result<AdvanceResult>
+}
+```
+
+- The tokens are copied at submission. Every check `advance` makes before
+  applying a token (handles, `Busy`, `StaleHandle`, `PositionLimit`,
+  `InvalidToken`) is reported by `advance_async` itself; errors while applying
+  tokens (`ResourceExhausted`, `InternalFailure`, `Cancelled`) by `wait()`.
+- While the operation is Pending or Running, every other call on that branch
+  (`advance`, `advance_async`, KEEP, DISCARD and `inspect(branch)`) returns
+  `Busy` and changes nothing. Snapshots, including the branch's source, other
+  branches, `fork`, `root_snapshot` and `memory_stats` keep working.
+- Success gives exactly the state and logits of the synchronous `advance`.
+  Failure and cancellation roll the branch back to its prior boundary, Ready
+  and usable; the staged storage is freed. A branch never holds part of the
+  tokens.
+- Cancellation is cooperative. A Pending operation is cancelled at once. A
+  Running one is checked before it starts and after every token (reference
+  model) or every engine chunk of up to 512 tokens (llama.cpp backend). A
+  cancel that arrives after the commit does nothing and the operation
+  succeeds.
+- `wait()` blocks until the operation is final and may be called any number
+  of times, from several threads; it always returns the same result. By the
+  time it returns, the branch is Ready again.
+- Dropping an `Operation` does not cancel it: the advance completes and the
+  branch becomes Ready. Dropping the `Branch` handle while an operation is
+  outstanding lets the operation finish, then discards the branch.
+- `Config::async_worker_threads` (default 1, at least 1) sets the number of
+  worker threads. They start on the first `advance_async` call. Operations run
+  first in, first out; there is no caller-supplied executor. Destroying a
+  runtime, or move-assigning another one over it, cancels its unfinished
+  operations (a committed one completes) and joins its threads; this waits for
+  at most one token or engine chunk per running operation. An `Operation` may
+  outlive its runtime and still reports its final result. Moving a runtime
+  keeps its operations running.
+- Backpressure is fail-fast, as for the synchronous calls: an exhausted budget
+  or llama.cpp state slot fails with `ResourceExhausted`; nothing waits.
+
+The state tables for operations are in [the semantics page](SEMANTICS.md).
+The llama.cpp runtime always uses one worker thread, because
+`LlamaCppConfig` has no field for it; its engine calls are serialized anyway.
+
 ## llama.cpp backend
 
 An optional, experimental backend runs the same API on llama.cpp:
@@ -93,11 +146,11 @@ and is not installed. Its numerical contract, capacity limits, extra
 
 ## Scope and limitations
 
-This milestone is intentionally synchronous. A branch mutation uses a
-try-locked branch guard and reports `Busy` if another mutation is in progress,
-but there are no asynchronous operation handles, cancellation, device leases,
-waiting backpressure, or device memory yet; a discard during an advance still
-returns `Busy`. Finer-grained recurrent deltas, sliding-window components,
+A branch accepts one advance at a time and reports `Busy` to any other call
+while one is outstanding; a discard during an advance returns `Busy`. A
+synchronous `advance` cannot be cancelled, and cancellation never interrupts
+work inside one llama.cpp chunk. There are no device leases, waiting
+backpressure, or device memory yet. Finer-grained recurrent deltas, sliding-window components,
 checkpoint/replay, eviction policies, real-model benchmarks, packaging of the
 llama.cpp adapter, and GPU backends remain future work.
 
@@ -105,8 +158,10 @@ Model and adapter compatibility is represented by each runtime's context
 ownership; snapshots cannot be used with another runtime. Sampling stream
 splitting and a separate sampler API remain future work. External application
 side effects are outside the runtime's state boundary. The public `TestHooks`
-type exists for deterministic semantic tests of Busy and failure atomicity; it
-is not a scheduler or fault model for production backends.
+type exists for deterministic semantic tests of Busy, failure atomicity and
+cancellation (it can pause an asynchronous advance before it starts, after a
+given token count, or after its commit); it is not a scheduler or fault model
+for production backends.
 
 ## Related work
 

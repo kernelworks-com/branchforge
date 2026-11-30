@@ -62,9 +62,11 @@ shows error handling, branching, inspection, and cleanup. See the
 - Immutable snapshots, checked branch handles, and stale-handle rejection.
 - Atomic advance and KEEP failures: rejected work preserves the prior branch state.
 - A `Busy` result when another mutation holds the branch, plus automatic cleanup.
+- `advance_async` with a waitable, cancellable `Operation`; a cancelled advance rolls
+  the branch back ([details](docs/REFERENCE.md#asynchronous-advance)).
 - An optional, experimental CPU-only [llama.cpp backend](docs/LLAMA_CPP.md), built from source and tested with a small random-weight model.
 
-A sampler, async operations, cancellation, GPU backends, and validation with
+A sampler, GPU backends, and validation with
 real models are future work. Branches do not merge, and application side effects are outside the
 snapshot. The [CPU benchmark](docs/BENCHMARKS.md) measures only the toy runtime's
 storage and lifecycle cost; no performance advantage is claimed for real models.

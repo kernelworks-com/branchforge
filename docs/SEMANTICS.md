@@ -1,17 +1,20 @@
 # Branch and snapshot semantics
 
-This page states what the synchronous CPU reference runtime does today, as
-implemented in [`src/branchforge.cpp`](../src/branchforge.cpp). Every row names
-the test in [`tests/runtime_tests.cpp`](../tests/runtime_tests.cpp) that
-demonstrates it. Rows marked *code only* follow from the implementation but no
-test exercises them yet. Ownership and API notes are in the
-[technical reference](REFERENCE.md).
+This page states what the CPU reference runtime does today, as implemented in
+[`src/branchforge.cpp`](../src/branchforge.cpp). Every row names the test that
+demonstrates it: synchronous behavior in
+[`tests/runtime_tests.cpp`](../tests/runtime_tests.cpp), asynchronous
+operations in [`tests/async_tests.cpp`](../tests/async_tests.cpp). Rows marked
+*code only* follow from the implementation but no test exercises them yet.
+Ownership and API notes are in the [technical reference](REFERENCE.md).
 
 A runtime created by the optional llama.cpp backend follows the same states,
 transitions and checks, tested in `tests/llama_cpp_tests.cpp`. It adds
 `ResourceExhausted` cases (`fork` and `root_snapshot` when every state slot
 is in use, `advance` when the unified cache is full) and reports position and
-token history only; see [the llama.cpp backend page](LLAMA_CPP.md).
+token history only; see [the llama.cpp backend page](LLAMA_CPP.md). Its
+asynchronous operations check for cancellation at engine-chunk boundaries
+rather than after every token.
 
 ## States
 
@@ -20,7 +23,7 @@ A branch's runtime-side record is in exactly one state:
 | State | Meaning |
 |---|---|
 | Ready | At a completed token boundary; may be advanced, inspected, kept or discarded. |
-| Advancing | An `advance` call holds the branch. Internal only: other calls see `Busy`. |
+| Advancing | An advance holds the branch: a synchronous `advance` call, or an `advance_async` operation from submission until it finishes (Pending or Running). Internal only: other calls on the branch see `Busy`. |
 | Kept | Finalized by KEEP. Its state was published as a snapshot and the branch storage cleared. |
 | Discarded | Finalized by DISCARD, by destroying the handle, or by move-assigning over it. |
 
@@ -32,6 +35,21 @@ may reuse the slot with a higher generation, so the old handle stays stale.
 
 A `Snapshot` is *valid* or *empty* (default-constructed or after `reset()`).
 A valid snapshot is immutable. Copies share the same immutable state and id.
+
+An `Operation` returned by `advance_async` reports one of these
+`OperationStatus` values:
+
+| Status | Meaning |
+|---|---|
+| Pending | Queued; no worker thread has taken it. |
+| Running | A worker thread has taken it. Tokens may be applied to private staged state; nothing is published until the commit. |
+| Succeeded | Committed. The branch is at the new boundary and Ready. |
+| Failed | Rolled back after an error. The branch is at its prior boundary and Ready. |
+| Cancelled | Rolled back after a cancellation. The branch is at its prior boundary and Ready. |
+
+The last three are final. The branch is Ready (or Discarded, see below)
+before `status()` reports a final value or `wait()` returns. An empty
+`Operation` (default-constructed or moved-from) reports `Failed`.
 
 ## Legal transitions
 
@@ -50,7 +68,19 @@ A valid snapshot is immutable. Copies share the same immutable state and id.
 | Ready | destroy the handle | Discarded; slot released. | `test_raii_releases_unfinalized_branch` |
 | active handle | move-construct | Destination owns the branch; source becomes empty. | `test_checked_contexts_and_handles` |
 | active destination | move-assign another branch into it | The destination's previous branch becomes Discarded and its slot is released; the source becomes empty. | `test_move_assignment_releases_destination_slot` |
-| Advancing | handle destroyed or move-assigned over while an `advance` runs on another thread | Destruction does not block. The in-flight `advance` completes and returns its result, then the branch becomes Discarded and its slot is released. Not specified as a supported pattern until asynchronous operations exist. | *code only* |
+| Advancing | handle destroyed or move-assigned over while an advance is outstanding | Destruction waits only for the branch's short internal lock, not for the advance. The advance runs to its end and reports its result, then the branch becomes Discarded, its slot is released and its storage freed. | `test_dropped_operation_completes` (async), `test_deferred_free_during_blocked_advance` in `tests/storage_tests.cpp` (sync) |
+| Ready | `advance_async(branch, tokens)` | Ready → Advancing; returns an `Operation` in Pending. The tokens are copied. | `test_async_matches_sync`, `test_tokens_are_copied_at_submission` |
+| Pending / Running | the operation commits | Advancing → Ready at the new boundary; status Succeeded. State, logits and storage accounting equal those of the same `advance` call, bit for bit. | `test_async_matches_sync` |
+| Pending / Running | an error while applying tokens (allocation, budget, injected fault) | Advancing → Ready at the prior boundary; live storage back to its pre-call figures; status Failed. | `test_injected_failure_rolls_back`, `test_budget_exhaustion_is_fail_fast` |
+| Pending | `cancel()` | Completes at once: Advancing → Ready, unchanged; status Cancelled, even while every worker is busy. | `test_cancel_pending_operation` |
+| Running, not committed | `cancel()` | Takes effect at the next check (before any work, then after each token; after each engine chunk for llama.cpp): Advancing → Ready at the prior boundary, live storage back to its pre-call figures; status Cancelled. A retry then gives the same result as an uninterrupted run. | `test_cancel_at_every_lifecycle_point` |
+| Running, committed | `cancel()` | No effect; status Succeeded. | `test_cancel_at_every_lifecycle_point` |
+| any | `cancel()` again, after completion, on an empty handle, or after the runtime is gone | No effect. | `test_cancel_at_every_lifecycle_point`, `test_runtime_destroyed_with_operations` |
+| any | `wait()` | Blocks until final, then returns the result (the error for Failed and Cancelled). Repeatable and callable from several threads; always the same result. | `test_operation_handle_rules` |
+| any | destroy or overwrite the `Operation` | The operation is not cancelled: it runs to its end and its result is dropped. | `test_dropped_operation_completes` |
+| Pending / Running | destroy the `Runtime`, or move-assign another runtime over it | Pending operations are cancelled; Running ones are cancelled at their next check unless already committed; then the worker threads are joined. Every `Operation` has a final result afterwards and stays usable. | `test_runtime_destroyed_with_operations`, `test_runtime_move_with_operations` |
+| Pending / Running | move-construct the `Runtime` | Operations continue under the new runtime object; the moved-from one returns `InvalidHandle`. | `test_runtime_move_with_operations` |
+| Advancing | `inspect(snapshot)`, `fork(snapshot)`, `root_snapshot()`, `memory_stats()`, and every call on other branches | Unaffected; snapshots, including the one the branch was forked from, keep their state. | `test_siblings_and_snapshots_unaffected` |
 | finalized | slot reuse by a later `fork` | Same slot id, higher generation; the old handle still gets `StaleHandle`. | `test_independent_branches_and_keep` |
 | finalized at the maximum generation | later `fork` | The slot is retired and never reused; a fresh slot is allocated. | `test_generation_exhaustion_is_not_reused` |
 
@@ -72,7 +102,7 @@ first matching row determines the code.
 | Runtime is moved-from | `InvalidHandle` | unchanged | *code only* |
 | Branch handle is empty (default or moved-from) | `InvalidHandle` | unchanged | `test_checked_contexts_and_handles` |
 | Branch belongs to another runtime | `WrongRuntime` | unchanged | `test_checked_contexts_and_handles` |
-| Another call holds the branch | `Busy` | unchanged; the in-flight call completes normally | `test_busy_is_deterministic` |
+| Another call holds the branch, or an asynchronous operation on it is Pending or Running | `Busy` | unchanged; the in-flight call or operation completes normally | `test_busy_is_deterministic`, `require_busy` in `tests/async_tests.cpp` |
 | Branch was kept or discarded (including after slot reuse) | `StaleHandle` | unchanged | `test_independent_branches_and_keep` |
 | Position plus token count would exceed `max_position` | `PositionLimit` | unchanged (checked before any token is applied) | `test_supplied_tokens_and_atomic_failures` |
 | A token ID is `>= vocabulary_size` | `InvalidToken` | unchanged (checked before any token is applied) | `test_supplied_tokens_and_atomic_failures` |
@@ -83,6 +113,39 @@ The new state is computed on a private copy and published only on success, so
 a failed `advance` never exposes partial state. If the handle was destroyed
 during a failed `advance`, the branch still becomes Discarded afterwards.
 
+### `advance_async(branch, tokens)`
+
+The checks of `advance` up to and including `InvalidToken` run in the same
+order and are returned by `advance_async` itself; no `Operation` is created.
+The remaining rows are returned by the call or by `Operation::wait`:
+
+| Condition | Reported by | `ErrorCode` | State after | Test |
+|---|---|---|---|---|
+| Runtime is moved-from | call | `InvalidHandle` | unchanged | `test_runtime_move_with_operations` |
+| Branch handle is empty | call | `InvalidHandle` | unchanged | `test_operation_handle_rules` |
+| Branch belongs to another runtime | call | `WrongRuntime` | unchanged | `test_operation_handle_rules` |
+| An advance or other call holds the branch | call | `Busy` | unchanged | `require_busy` in `tests/async_tests.cpp` |
+| Branch was kept or discarded | call | `StaleHandle` | unchanged | `test_operation_handle_rules` |
+| Position limit, invalid token | call | `PositionLimit`, `InvalidToken` | unchanged | `test_operation_handle_rules` |
+| No worker thread can be started, or the operation cannot be allocated or queued | call | `ResourceExhausted` | unchanged | *code only* |
+| Allocation fails or the memory budget would be exceeded | `wait` | `ResourceExhausted` | branch Ready at its prior boundary | `test_budget_exhaustion_is_fail_fast`, `test_injected_failure_rolls_back` |
+| Cancelled before the commit | `wait` | `Cancelled` | branch Ready at its prior boundary | `test_cancel_at_every_lifecycle_point`, `test_cancel_pending_operation` |
+| Runtime destroyed or move-assigned over before the commit | `wait` | `Cancelled` | branch Ready at its prior boundary (no runtime handle can use it any more) | `test_runtime_destroyed_with_operations` |
+| Any other exception while computing | `wait` | `InternalFailure` | branch Ready at its prior boundary | *code only* |
+
+Backpressure is fail-fast: no call waits for memory, a budget, or a llama.cpp
+state slot. A branch has at most one outstanding operation, so the queue
+never holds more operations than there are live branches.
+
+### `Operation`
+
+| Call and condition | Result | Test |
+|---|---|---|
+| `wait()` on an empty handle | `InvalidHandle` | `test_operation_handle_rules` |
+| `wait()` when the result cannot be copied | `ResourceExhausted`; a later `wait()` can succeed | *code only* |
+| `status()` on an empty handle | `Failed` | `test_operation_handle_rules` |
+| `cancel()` on an empty or finished handle | no effect | `test_operation_handle_rules`, `test_runtime_destroyed_with_operations` |
+
 ### `discard_or_keep(branch, decision)`
 
 | Condition | `ErrorCode` | State after | Test |
@@ -91,13 +154,15 @@ during a failed `advance`, the branch still becomes Discarded afterwards.
 | `decision` is neither `Keep` nor `Discard` | `InvalidArgument` | unchanged; handle stays valid | `test_invalid_decision_is_atomic` |
 | Branch handle is empty | `InvalidHandle` | unchanged | *code only* |
 | Branch belongs to another runtime | `WrongRuntime` | unchanged | *code only* |
-| Another call holds the branch | `Busy` | unchanged | *code only* |
+| Another call holds the branch, or an asynchronous operation on it is Pending or Running | `Busy` | unchanged | `require_busy` and `test_keep_discard_race` in `tests/async_tests.cpp` |
 | Branch was already kept or discarded | `StaleHandle` | unchanged | `test_duplicate_finalization_is_rejected` |
 | KEEP cannot allocate the snapshot | `ResourceExhausted` | branch stays Ready and valid with the same state; a retry can succeed. One snapshot id is consumed. | `test_keep_failure_is_atomic` |
 | Any other exception during finalization | `InternalFailure` | branch stays Ready | *code only* |
 
 KEEP on a branch that another call holds returns `Busy`; it never guesses a
-snapshot boundary.
+snapshot boundary. When KEEP races an asynchronous advance from another
+thread, the kept snapshot holds either the complete prior boundary or the
+complete new one (`test_keep_discard_race`).
 
 ### `fork(snapshot)`
 
@@ -117,12 +182,13 @@ snapshot boundary.
 | `inspect(snapshot)` from another runtime | `WrongRuntime` | *code only* |
 | `inspect(branch)` with an empty handle | `InvalidHandle` | *code only* |
 | `inspect(branch)` from another runtime | `WrongRuntime` | *code only* |
-| `inspect(branch)` while another call holds the branch (including a concurrent `inspect`) | `Busy` | *code only* |
+| `inspect(branch)` while another call holds the branch (including a concurrent `inspect`) or an asynchronous operation on it is Pending or Running | `Busy` | `require_busy` in `tests/async_tests.cpp` |
 | `inspect(branch)` after KEEP or DISCARD | `StaleHandle` | `test_independent_branches_and_keep` |
 | `root_snapshot()` on a moved-from runtime | `InvalidHandle` | *code only* |
 | `root_snapshot()` cannot allocate | `ResourceExhausted` | *code only* |
 | `Runtime::create` with `vocabulary_size == 0` | `InvalidArgument` | `test_checked_contexts_and_handles` |
 | `Runtime::create` with `recurrent_width == 0` or an empty `adapter_id` | `InvalidArgument` | *code only* |
+| `Runtime::create` with `async_worker_threads == 0` | `InvalidArgument` | `test_operation_handle_rules` |
 
 The `Runtime(Config)` constructor throws `std::invalid_argument` for the same
 invalid configurations instead of returning an error (*code only*). Inspection
@@ -130,18 +196,19 @@ never changes state.
 
 ## Not implemented
 
-The planned lifecycle has more states and operations than the synchronous
-runtime. None of the following exist, and no code path produces them:
+The planned lifecycle has more states and operations than the runtime. None
+of the following exist, and no code path produces them:
 
 | Planned item | Status |
 |---|---|
-| Advancing → Cancelling → Discarded | Not implemented. There is no cancel operation; an `advance` always runs to completion or fails atomically. |
+| Advancing → Cancelling → Discarded | Not implemented as planned. A cancelled advance rolls the branch back to Ready at its prior boundary instead; a cancel never discards a branch. A synchronous `advance` cannot be cancelled. |
 | Advancing → Poisoned on unrecoverable partial failure | Not implemented. No `Poisoned` state or error code exists; every failure leaves the prior boundary. |
-| Asynchronous operations (operation handles with wait, status, cancel) | Not implemented. All calls are synchronous. |
-| Operation leases, deferred physical reclamation, memory backpressure | Not implemented. Finalization clears branch storage immediately. |
+| Stopping work already inside the model engine | Not implemented. A cancel is only observed between tokens (reference model) or between llama.cpp chunks of up to 512 tokens. |
+| Waiting backpressure policies | Not implemented. Exhausted budgets and slots fail at once with `ResourceExhausted`. |
+| Caller-supplied executors, completion callbacks, priorities | Not implemented. Each runtime runs operations first in, first out on its own `Config::async_worker_threads` threads. |
 | Sampler API (`sample_and_advance`) | Not implemented. `advance` only consumes supplied token IDs. |
 | RNG stream splitting for new branches | Not implemented. `fork` copies the RNG state verbatim, so sibling branches start with identical RNG state (see `test_full_state_and_logits_match_eager_reference`). |
 
 `ErrorCode` values used by the runtime today are `InvalidArgument`,
 `InvalidHandle`, `StaleHandle`, `WrongRuntime`, `Busy`, `InvalidToken`,
-`PositionLimit`, `ResourceExhausted` and `InternalFailure`.
+`PositionLimit`, `ResourceExhausted`, `InternalFailure` and `Cancelled`.
