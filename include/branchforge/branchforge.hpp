@@ -18,6 +18,7 @@ struct RuntimeContext;
 
 namespace detail {
 struct RuntimeFactory;
+struct OperationRunner;
 }  // namespace detail
 
 enum class ErrorCode {
@@ -30,6 +31,9 @@ enum class ErrorCode {
   PositionLimit,
   ResourceExhausted,
   InternalFailure,
+  // An asynchronous advance was cancelled before it committed. The branch is
+  // unchanged.
+  Cancelled,
 };
 
 struct Error {
@@ -111,6 +115,10 @@ struct Config {
   // unlimited. An operation that would exceed it fails with
   // ResourceExhausted and leaves existing state unchanged.
   std::uint64_t max_live_state_bytes = 0;
+  // Number of worker threads that run Runtime::advance_async operations. Must
+  // be at least 1. The threads start on the first advance_async call, so a
+  // runtime that only uses synchronous calls starts none.
+  std::size_t async_worker_threads = 1;
 };
 
 // Deterministic controls used by the reference-runtime tests. They make
@@ -126,11 +134,35 @@ class TestHooks {
   void fail_next_keep();
   void force_next_branch_generation_for_testing(std::uint64_t generation);
 
+  // Pause points of advance_async operations. Each call arms one pause: the
+  // next asynchronous advance that reaches the point stops there, on its
+  // worker thread, until resume_async() is called or the operation is
+  // cancelled (cancel() wakes a paused operation, which then rolls back unless
+  // it has already committed). Synchronous advance never pauses here.
+  //   before start: the worker has taken the operation; nothing is applied.
+  //   after tokens: `token_count` tokens are applied to the private staged
+  //     state and nothing is published. The reference model passes every
+  //     token count; the llama.cpp backend passes the count at the end of
+  //     each engine chunk, and pauses while holding its engine lock, so other
+  //     engine calls wait until it resumes. A pause at the full token count
+  //     is the last point before the commit.
+  //   after commit: the new state is published but the operation is not yet
+  //     complete, so the branch still reports Busy. A cancel here is ignored.
+  // block_next_advance() also stops asynchronous advances, but neither
+  // cancel() nor Runtime destruction releases it; use these pauses instead.
+  void pause_next_async_before_start();
+  void pause_next_async_after_tokens(std::size_t token_count);
+  void pause_next_async_after_commit();
+  // Blocks until an operation has reached the armed pause point.
+  void wait_until_async_paused() const;
+  void resume_async();
+
  private:
   struct State;
   std::shared_ptr<State> state_;
 
   friend class Runtime;
+  friend struct detail::OperationRunner;
   void wait_at_advance_gate();
   [[nodiscard]] bool fail_after_token_count(std::size_t token_count);
   [[nodiscard]] bool consume_keep_failure();
@@ -173,6 +205,69 @@ struct MemoryStats {
 struct AdvanceResult {
   std::uint64_t position = 0;
   std::vector<float> logits;
+};
+
+enum class OperationStatus {
+  // Submitted and waiting for a worker thread.
+  Pending,
+  // A worker thread is applying the tokens.
+  Running,
+  // The tokens were committed; wait() returns the AdvanceResult.
+  Succeeded,
+  // The advance failed and the branch is unchanged; wait() returns the error.
+  Failed,
+  // The advance was cancelled before it committed and the branch is
+  // unchanged; wait() returns ErrorCode::Cancelled.
+  Cancelled,
+};
+
+// Handle of one Runtime::advance_async call. Move-only. While the operation is
+// Pending or Running its branch rejects every other call on it with Busy; by
+// the time status() reports a final state or wait() returns, the branch is
+// Ready again (or Discarded, if its handle was destroyed meanwhile).
+//
+// Destroying or overwriting an Operation does not cancel it: the advance
+// still runs to completion (or is cancelled by Runtime destruction) and its
+// result is dropped. An Operation may outlive its Runtime; destroying the
+// Runtime cancels unfinished operations and waits for its worker threads, so
+// every operation has a final result afterwards.
+class Operation {
+ public:
+  Operation() = default;
+  Operation(const Operation&) = delete;
+  Operation& operator=(const Operation&) = delete;
+  Operation(Operation&&) noexcept = default;
+  Operation& operator=(Operation&&) noexcept = default;
+  ~Operation() = default;
+
+  // False for a default-constructed or moved-from handle.
+  [[nodiscard]] bool valid() const noexcept { return state_ != nullptr; }
+
+  // Current state. An empty handle reports Failed.
+  [[nodiscard]] OperationStatus status() const noexcept;
+
+  // Requests cancellation. A Pending operation is cancelled immediately; a
+  // Running one stops at its next cancellation check (before it starts, and
+  // after each token or engine chunk) and rolls the branch back. A request
+  // that arrives after the operation committed has no effect, and the
+  // operation reports success. Safe to call repeatedly, from any thread, on a
+  // finished or empty handle, and after the Runtime is destroyed.
+  void cancel() noexcept;
+
+  // Blocks until the operation has finished and returns its result: the
+  // AdvanceResult on success, otherwise the error (Cancelled for a cancelled
+  // operation). May be called any number of times and from several threads;
+  // every call returns the same result. An empty handle returns
+  // InvalidHandle at once.
+  [[nodiscard]] Result<AdvanceResult> wait() const;
+
+ private:
+  struct State;
+  friend struct detail::OperationRunner;
+
+  explicit Operation(std::shared_ptr<State> state) : state_(std::move(state)) {}
+
+  std::shared_ptr<State> state_;
 };
 
 class Runtime;
@@ -220,6 +315,7 @@ class Branch {
  private:
   struct Control;
   friend class Runtime;
+  friend struct detail::OperationRunner;
 
   Branch(std::shared_ptr<Control> control,
          std::uint64_t id,
@@ -247,8 +343,15 @@ class Runtime {
   // std::invalid_argument when a configuration is invalid.
   static Result<Runtime> create(Config config);
 
+  // Moving a runtime moves its worker threads and outstanding operations
+  // with it. Move-assigning over a runtime, or destroying it, first cancels
+  // its unfinished advance_async operations and joins its worker threads: a
+  // Pending operation is cancelled at once, a Running one at its next
+  // cancellation check, and one that has already committed completes. This
+  // waits for at most one token (reference model) or one engine chunk
+  // (llama.cpp backend) per running operation and never throws.
   Runtime(Runtime&&) noexcept = default;
-  Runtime& operator=(Runtime&&) noexcept = default;
+  Runtime& operator=(Runtime&& other) noexcept;
   Runtime(const Runtime&) = delete;
   Runtime& operator=(const Runtime&) = delete;
   ~Runtime();
@@ -271,6 +374,20 @@ class Runtime {
       Branch& branch,
       std::span<const TokenId> token_ids) const;
 
+  // Submits the same advance to the runtime's worker threads and returns at
+  // once. The tokens are copied, so `token_ids` need not outlive the call.
+  // Every check that advance makes before applying a token (handle, runtime,
+  // Busy, StaleHandle, PositionLimit, InvalidToken) is made here and
+  // reported as this call's error; errors found while applying tokens
+  // (ResourceExhausted, InternalFailure, Cancelled) are reported by
+  // Operation::wait. On success the branch is Busy until the operation
+  // finishes. Returns ResourceExhausted if a worker thread cannot be started.
+  // A cancelled or failed operation leaves the branch exactly at its prior
+  // boundary; a succeeded one gives the same state and result as advance.
+  [[nodiscard]] Result<Operation> advance_async(
+      Branch& branch,
+      std::span<const TokenId> token_ids) const;
+
   // KEEP creates an immutable snapshot at the completed branch boundary and
   // consumes the branch. DISCARD invalidates the branch and returns no
   // snapshot. Both decisions are atomic with respect to branch mutation.
@@ -278,6 +395,8 @@ class Runtime {
       Branch& branch,
       BranchDecision decision) const;
 
+  // inspect(snapshot) works at any time. inspect(branch) returns Busy while an
+  // advance (synchronous or asynchronous) is outstanding on that branch.
   [[nodiscard]] Result<StateView> inspect(const Snapshot& snapshot) const;
   [[nodiscard]] Result<StateView> inspect(const Branch& branch) const;
 

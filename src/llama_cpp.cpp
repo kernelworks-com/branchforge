@@ -161,7 +161,7 @@ class LlamaBackend final : public detail::Backend {
 
   Result<AdvanceResult> advance(detail::BackendState& state_ref,
                                 std::span<const TokenId> tokens,
-                                const detail::AdvanceFailurePoint& fail) override;
+                                const detail::AdvanceCheckpoint& checkpoint) override;
 
   StateView view(const detail::BackendState& state_ref) const override {
     const auto& state = static_cast<const LlamaState&>(state_ref);
@@ -199,11 +199,13 @@ class LlamaBackend final : public detail::Backend {
 // succeeded does the scratch sequence replace the branch's sequence; on any
 // failure the scratch sequence is removed whole and the branch is unchanged.
 // llama.cpp cannot remove a partial range from recurrent state, so this never
-// relies on trimming a sequence back.
+// relies on trimming a sequence back. Cancellation is checked through the
+// checkpoint after each llama_process call, so a cancelled advance stops at
+// a chunk boundary and is rolled back like a failed one.
 Result<AdvanceResult> LlamaBackend::advance(
     detail::BackendState& state_ref,
     std::span<const TokenId> tokens,
-    const detail::AdvanceFailurePoint& fail) {
+    const detail::AdvanceCheckpoint& checkpoint) {
   auto& state = static_cast<LlamaState&>(state_ref);
   const std::uint64_t start = state.position();
   if (tokens.empty()) {
@@ -279,9 +281,16 @@ Result<AdvanceResult> LlamaBackend::advance(
                          std::to_string(status));
       }
       applied += chunk;
-      if (fail && fail(applied)) {
+      const detail::AdvanceCheck check =
+          checkpoint ? checkpoint(applied) : detail::AdvanceCheck::Continue;
+      if (check == detail::AdvanceCheck::InjectedFailure) {
         return reject(ErrorCode::ResourceExhausted,
                      "injected failure after " + std::to_string(applied) +
+                         " tokens");
+      }
+      if (check == detail::AdvanceCheck::Cancelled) {
+        return reject(ErrorCode::Cancelled,
+                     "advance cancelled after " + std::to_string(applied) +
                          " tokens");
       }
     }

@@ -1,5 +1,7 @@
 @PACKAGE_INIT@
 
-# The installed static library has no third-party link dependencies.
+# The installed static library needs only the platform thread library.
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
 include("${CMAKE_CURRENT_LIST_DIR}/branchforgeTargets.cmake")
 check_required_components(branchforge)

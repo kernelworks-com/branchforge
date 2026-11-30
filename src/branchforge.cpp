@@ -5,12 +5,20 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <deque>
+#include <exception>
+#include <functional>
 #include <limits>
 #include <mutex>
 #include <new>
 #include <stdexcept>
+#include <string>
 #include <string_view>
+#include <system_error>
+#include <thread>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 
 namespace branchforge {
 
@@ -185,6 +193,13 @@ struct Snapshot::State {
   std::shared_ptr<detail::BackendState> backend;
 };
 
+namespace detail {
+
+// Lifecycle points of an asynchronous advance at which TestHooks can pause it.
+enum class AsyncPoint { None, BeforeStart, AfterTokens, AfterCommit };
+
+}  // namespace detail
+
 struct TestHooks::State {
   mutable std::mutex mutex;
   std::condition_variable condition;
@@ -194,6 +209,13 @@ struct TestHooks::State {
   std::optional<std::size_t> fail_after_tokens;
   bool fail_keep = false;
   std::optional<std::uint64_t> generation_override;
+  // Armed asynchronous pause point; reset when an operation reaches it.
+  detail::AsyncPoint async_armed = detail::AsyncPoint::None;
+  std::size_t async_armed_tokens = 0;
+  // Set when an operation reaches the armed point; stays set until the next
+  // pause is armed.
+  bool async_reached = false;
+  bool async_resume = false;
 };
 
 TestHooks::TestHooks() : state_(std::make_shared<State>()) {}
@@ -273,6 +295,210 @@ std::optional<std::uint64_t> TestHooks::consume_generation_override() {
   return value;
 }
 
+void TestHooks::pause_next_async_before_start() {
+  std::lock_guard lock(state_->mutex);
+  state_->async_armed = detail::AsyncPoint::BeforeStart;
+  state_->async_reached = false;
+  state_->async_resume = false;
+}
+
+void TestHooks::pause_next_async_after_tokens(std::size_t token_count) {
+  std::lock_guard lock(state_->mutex);
+  state_->async_armed = detail::AsyncPoint::AfterTokens;
+  state_->async_armed_tokens = token_count;
+  state_->async_reached = false;
+  state_->async_resume = false;
+}
+
+void TestHooks::pause_next_async_after_commit() {
+  std::lock_guard lock(state_->mutex);
+  state_->async_armed = detail::AsyncPoint::AfterCommit;
+  state_->async_reached = false;
+  state_->async_resume = false;
+}
+
+void TestHooks::wait_until_async_paused() const {
+  std::unique_lock lock(state_->mutex);
+  state_->condition.wait(lock, [this] { return state_->async_reached; });
+}
+
+void TestHooks::resume_async() {
+  {
+    std::lock_guard lock(state_->mutex);
+    state_->async_resume = true;
+  }
+  state_->condition.notify_all();
+}
+
+namespace detail {
+
+// Internal operations shared by Runtime, Operation, and the worker threads.
+// A friend of Branch, Operation, Runtime, and TestHooks.
+struct OperationRunner {
+  using Control = Branch::Control;
+  using OperationState = Operation::State;
+
+  // Checks that `branch` can be advanced by `tokens` and marks it Advancing.
+  // The caller must call finish() once the advance is over.
+  static Result<std::shared_ptr<Control>> begin(
+      const std::shared_ptr<RuntimeContext>& context,
+      const Branch& branch,
+      std::span<const TokenId> tokens);
+
+  // Applies `tokens` to a branch marked Advancing and publishes the new
+  // boundary on success; on failure the branch state is unchanged.
+  // `operation` is null for a synchronous advance.
+  static Result<AdvanceResult> execute(RuntimeContext& context,
+                                       Control& control,
+                                       std::span<const TokenId> tokens,
+                                       OperationState* operation);
+
+  // Ends an advance: the branch becomes Ready, or Discarded if its handle
+  // was abandoned meanwhile.
+  static void finish(RuntimeContext& context, Control& control) noexcept;
+
+  // Runtime::advance_async.
+  static Result<Operation> submit(const std::shared_ptr<RuntimeContext>& context,
+                                  const Branch& branch,
+                                  std::span<const TokenId> tokens);
+
+  // Worker-thread body of one operation.
+  static void run(const std::shared_ptr<OperationState>& operation) noexcept;
+
+  // Completes a Pending operation as Cancelled. Returns false if a worker has
+  // already taken it or it is finished.
+  static bool cancel_pending(OperationState& operation) noexcept;
+
+  // Sets the cancellation flag and wakes the operation if a test hook has
+  // paused it.
+  static void request_cancel(OperationState& operation) noexcept;
+
+  // Makes the branch Ready, records the result, and wakes waiters.
+  static void complete(OperationState& operation,
+                       Result<AdvanceResult> result) noexcept;
+
+  // Test pause point; returns at once unless a TestHooks pause is armed for
+  // this point.
+  static void pause(OperationState& operation,
+                    AsyncPoint point,
+                    std::size_t token_count) noexcept;
+};
+
+// Raised inside the reference advance when a cancellation check stops it.
+class AdvanceCancelled : public std::exception {
+ public:
+  const char* what() const noexcept override { return "advance cancelled"; }
+};
+
+// The worker threads of one runtime. Threads start on the first submit and
+// are joined by shutdown(). Each queued operation belongs to a different
+// branch (a branch has at most one outstanding operation), so the queue is
+// bounded by the number of live branches.
+class AsyncExecutor {
+ public:
+  using OperationPtr = std::shared_ptr<OperationRunner::OperationState>;
+
+  explicit AsyncExecutor(std::size_t thread_count)
+      : thread_count_(thread_count) {}
+  AsyncExecutor(const AsyncExecutor&) = delete;
+  AsyncExecutor& operator=(const AsyncExecutor&) = delete;
+  ~AsyncExecutor() { shutdown(); }
+
+  // Queues `operation`. Returns false after shutdown. Throws
+  // std::system_error or std::bad_alloc, with nothing queued, when no worker
+  // thread can be started or the queue cannot grow.
+  bool submit(OperationPtr operation) {
+    std::unique_lock lock(mutex_);
+    if (stopping_) {
+      return false;
+    }
+    if (threads_.empty()) {
+      running_.reserve(thread_count_);
+      threads_.reserve(thread_count_);
+      try {
+        for (std::size_t index = 0; index < thread_count_; ++index) {
+          threads_.emplace_back([this] { work(); });
+        }
+      } catch (...) {
+        // Keep whatever threads did start; fail only if there are none.
+        if (threads_.empty()) {
+          throw;
+        }
+      }
+    }
+    queue_.push_back(std::move(operation));
+    lock.unlock();
+    condition_.notify_one();
+    return true;
+  }
+
+  // Cancels queued operations, asks running ones to cancel, and joins the
+  // threads. Idempotent; nothing can be submitted afterwards.
+  void shutdown() noexcept {
+    std::deque<OperationPtr> queued;
+    std::vector<std::thread> threads;
+    {
+      std::lock_guard lock(mutex_);
+      stopping_ = true;
+      queued.swap(queue_);
+      for (const auto& operation : running_) {
+        OperationRunner::request_cancel(*operation);
+      }
+      threads.swap(threads_);
+    }
+    condition_.notify_all();
+    for (const auto& operation : queued) {
+      OperationRunner::request_cancel(*operation);
+      OperationRunner::cancel_pending(*operation);
+    }
+    for (auto& thread : threads) {
+      try {
+        if (thread.get_id() == std::this_thread::get_id()) {
+          thread.detach();
+        } else {
+          thread.join();
+        }
+      } catch (const std::system_error&) {
+        // Nothing sensible remains to do for a thread that cannot be joined.
+      }
+    }
+  }
+
+ private:
+  void work() noexcept {
+    std::unique_lock lock(mutex_);
+    for (;;) {
+      condition_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
+      if (queue_.empty()) {
+        return;
+      }
+      OperationPtr operation = std::move(queue_.front());
+      queue_.pop_front();
+      // Capacity for every worker was reserved before the threads started.
+      running_.push_back(operation);
+      lock.unlock();
+      OperationRunner::run(operation);
+      lock.lock();
+      const auto found =
+          std::find(running_.begin(), running_.end(), operation);
+      if (found != running_.end()) {
+        *found = std::move(running_.back());
+        running_.pop_back();
+      }
+    }
+  }
+
+  std::mutex mutex_;
+  std::condition_variable condition_;
+  std::deque<OperationPtr> queue_;
+  std::vector<OperationPtr> running_;
+  std::vector<std::thread> threads_;
+  std::size_t thread_count_;
+  bool stopping_ = false;
+};
+
+}  // namespace detail
+
 struct RuntimeContext {
   static constexpr std::uint64_t kNoBranchSlot =
       std::numeric_limits<std::uint64_t>::max();
@@ -288,12 +514,15 @@ struct RuntimeContext {
                           std::shared_ptr<detail::Backend> backend_value = {})
       : config(std::move(config_value)),
         ledger(config.max_live_state_bytes),
-        backend(std::move(backend_value)) {}
+        backend(std::move(backend_value)),
+        executor(config.async_worker_threads) {}
 
   Config config;
   detail::StorageLedger ledger;
   // Null for the built-in reference model.
   std::shared_ptr<detail::Backend> backend;
+  // Shut down by the owning Runtime before it releases the context.
+  detail::AsyncExecutor executor;
   mutable std::mutex registry_mutex;
   std::vector<BranchSlot> branch_slots;
   std::uint64_t free_branch_head = kNoBranchSlot;
@@ -333,12 +562,34 @@ struct Branch::Control {
   std::shared_ptr<RuntimeContext> context;
   std::uint64_t id = 0;
   std::uint64_t generation = 0;
+  // Guards `status` and `abandon_requested`, and `state` while the branch is
+  // not Advancing. Held only for short sections. While the branch is
+  // Advancing, `state` belongs to the advance in progress and nothing else
+  // reads or writes it.
   mutable std::mutex mutex;
-  std::atomic<bool> abandon_requested{false};
+  // The handle was destroyed or overwritten while the branch was Advancing.
+  bool abandon_requested = false;
 
   enum class Status { Ready, Advancing, Kept, Discarded };
   Status status = Status::Ready;
   Snapshot::State state;
+};
+
+struct Operation::State {
+  // Reset when the operation completes.
+  std::shared_ptr<detail::OperationRunner::Control> control;
+  std::shared_ptr<TestHooks> hooks;
+  std::vector<TokenId> tokens;
+  std::atomic<bool> cancel_requested{false};
+  std::atomic<OperationStatus> status{OperationStatus::Pending};
+
+  std::mutex mutex;
+  std::condition_variable done_condition;
+  // Set by the worker that takes the operation, or by a cancel that
+  // completes it before any worker took it; whichever comes first.
+  bool claimed = false;
+  bool done = false;
+  std::optional<Result<AdvanceResult>> result;
 };
 
 const char* to_string(ErrorCode code) noexcept {
@@ -361,6 +612,8 @@ const char* to_string(ErrorCode code) noexcept {
       return "resource_exhausted";
     case ErrorCode::InternalFailure:
       return "internal_failure";
+    case ErrorCode::Cancelled:
+      return "cancelled";
   }
   return "unknown";
 }
@@ -396,6 +649,12 @@ bool valid_config(const Config& config, std::string* reason) {
       config.storage_mode != StorageMode::Shared) {
     if (reason != nullptr) {
       *reason = "storage_mode must be EagerCopy or Shared";
+    }
+    return false;
+  }
+  if (config.async_worker_threads == 0) {
+    if (reason != nullptr) {
+      *reason = "async_worker_threads must be at least 1";
     }
     return false;
   }
@@ -520,15 +779,19 @@ void Branch::abandon_noexcept() noexcept {
   if (!control_ || !active_) {
     return;
   }
-  control_->abandon_requested.store(true, std::memory_order_release);
-  std::unique_lock lock(control_->mutex, std::try_to_lock);
-  if (!lock.owns_lock()) {
-    return;
-  }
+  // Declared before the lock so the released storage is freed after unlock.
+  Snapshot::State released;
+  // Every section that holds this mutex is short (no model work), so this
+  // waits briefly at most.
+  std::lock_guard lock(control_->mutex);
   if (control_->status == Branch::Control::Status::Ready) {
     control_->status = Branch::Control::Status::Discarded;
+    released = std::move(control_->state);
     control_->state = Snapshot::State{};
     control_->context->release_branch_slot(control_->id, control_->generation);
+  } else if (control_->status == Branch::Control::Status::Advancing) {
+    // The advance in progress discards the branch when it ends.
+    control_->abandon_requested = true;
   }
 }
 
@@ -572,7 +835,21 @@ Runtime::Runtime(Config config) {
 Runtime::Runtime(std::shared_ptr<RuntimeContext> context)
     : context_(std::move(context)) {}
 
-Runtime::~Runtime() = default;
+Runtime::~Runtime() {
+  if (context_) {
+    context_->executor.shutdown();
+  }
+}
+
+Runtime& Runtime::operator=(Runtime&& other) noexcept {
+  if (this != &other) {
+    if (context_) {
+      context_->executor.shutdown();
+    }
+    context_ = std::move(other.context_);
+  }
+  return *this;
+}
 
 Result<Runtime> Runtime::create(Config config) {
   std::string reason;
@@ -728,93 +1005,130 @@ Result<Branch> Runtime::fork(const Snapshot& snapshot) const {
   }
 }
 
-Result<AdvanceResult> Runtime::advance(Branch& branch,
-                                       std::span<const TokenId> token_ids) const {
-  if (!context_) {
+namespace {
+
+Error cancelled_error(const std::string& when) {
+  return make_error(ErrorCode::Cancelled, "advance cancelled " + when);
+}
+
+}  // namespace
+
+Result<std::shared_ptr<detail::OperationRunner::Control>>
+detail::OperationRunner::begin(const std::shared_ptr<RuntimeContext>& context,
+                               const Branch& branch,
+                               std::span<const TokenId> tokens) {
+  if (!context) {
     return make_error(ErrorCode::InvalidHandle, "runtime is not initialized");
   }
   if (!branch.control_) {
     return make_error(ErrorCode::InvalidHandle, "branch handle is empty");
   }
   auto control = branch.control_;
-  if (!control->context || control->context.get() != context_.get()) {
+  if (!control->context || control->context.get() != context.get()) {
     return make_error(ErrorCode::WrongRuntime,
                       "branch belongs to a different runtime");
   }
 
   std::unique_lock lock(control->mutex, std::try_to_lock);
   if (!lock.owns_lock()) {
-    return make_error(ErrorCode::Busy, "branch has a mutating operation in progress");
+    return make_error(ErrorCode::Busy, "branch is in use by another call");
   }
   {
-    std::lock_guard registry_lock(context_->registry_mutex);
-    if (control->id >= context_->branch_slots.size()) {
+    std::lock_guard registry_lock(context->registry_mutex);
+    if (control->id >= context->branch_slots.size()) {
       return make_error(ErrorCode::StaleHandle, "branch slot no longer exists");
     }
-    const auto& slot = context_->branch_slots[control->id];
+    const auto& slot = context->branch_slots[control->id];
     if (!slot.active || slot.generation != control->generation) {
       return make_error(ErrorCode::StaleHandle,
                         "branch handle generation is no longer active");
     }
   }
-  if (control->status != Branch::Control::Status::Ready) {
+  if (control->status == Control::Status::Advancing) {
+    return make_error(ErrorCode::Busy,
+                      "branch has an advance in progress");
+  }
+  if (control->status != Control::Status::Ready) {
     return make_error(ErrorCode::StaleHandle, "branch is no longer mutable");
   }
 
-  if (token_ids.size() >
-      static_cast<std::size_t>(context_->config.max_position -
-                               std::min(context_->config.max_position,
+  if (tokens.size() >
+      static_cast<std::size_t>(context->config.max_position -
+                               std::min(context->config.max_position,
                                         control->state.position))) {
     return make_error(ErrorCode::PositionLimit,
                       "token sequence exceeds the configured position limit");
   }
-  for (const TokenId token : token_ids) {
-    if (token >= context_->config.vocabulary_size) {
+  for (const TokenId token : tokens) {
+    if (token >= context->config.vocabulary_size) {
       return make_error(ErrorCode::InvalidToken,
                         "token ID is outside the configured vocabulary");
     }
   }
+  // From here until finish() the branch state belongs to this advance.
+  control->status = Control::Status::Advancing;
+  return control;
+}
 
+void detail::OperationRunner::finish(RuntimeContext& context,
+                                     Control& control) noexcept {
+  // Declared before the lock so the released storage is freed after unlock.
+  Snapshot::State released;
+  std::lock_guard lock(control.mutex);
+  if (control.abandon_requested) {
+    control.status = Control::Status::Discarded;
+    released = std::move(control.state);
+    control.state = Snapshot::State{};
+    context.release_branch_slot(control.id, control.generation);
+  } else {
+    control.status = Control::Status::Ready;
+  }
+}
+
+Result<AdvanceResult> detail::OperationRunner::execute(
+    RuntimeContext& context,
+    Control& control,
+    std::span<const TokenId> token_ids,
+    OperationState* operation) {
   // The operation stages every change outside the published state: new or
   // copy-on-write pages, a private recurrent copy, and the scalar components.
   // Writes into an exclusively owned tail page only touch slots at or beyond
   // the published position, which no reader can observe. Publication below
-  // assigns all components together, so a failure at any point (budget,
-  // allocation, injected fault) leaves the branch at its prior boundary and
-  // the staged storage is reclaimed when it goes out of scope.
-  control->status = Branch::Control::Status::Advancing;
-  const auto finish = [&] {
-    if (control->abandon_requested.load(std::memory_order_acquire)) {
-      control->status = Branch::Control::Status::Discarded;
-      control->state = Snapshot::State{};
-      context_->release_branch_slot(control->id, control->generation);
-    } else {
-      control->status = Branch::Control::Status::Ready;
-    }
-  };
+  // assigns all components together, so a failure or cancellation at any
+  // point (budget, allocation, injected fault) leaves the branch at its prior
+  // boundary and the staged storage is reclaimed when it goes out of scope.
+  const auto& hooks = context.config.test_hooks;
   try {
-    if (context_->config.test_hooks) {
-      context_->config.test_hooks->wait_at_advance_gate();
+    if (hooks) {
+      hooks->wait_at_advance_gate();
     }
-    if (context_->backend) {
+    if (context.backend) {
       // The backend stages the new state itself and changes the branch only
       // on success; see Backend::advance.
-      detail::AdvanceFailurePoint fail;
-      if (const auto& hooks = context_->config.test_hooks) {
-        fail = [hooks](std::size_t token_count) {
-          return hooks->fail_after_token_count(token_count);
+      AdvanceCheckpoint checkpoint;
+      if (hooks || operation != nullptr) {
+        checkpoint = [&hooks, operation](std::size_t token_count) {
+          if (hooks && hooks->fail_after_token_count(token_count)) {
+            return AdvanceCheck::InjectedFailure;
+          }
+          if (operation != nullptr) {
+            pause(*operation, AsyncPoint::AfterTokens, token_count);
+            if (operation->cancel_requested.load(std::memory_order_acquire)) {
+              return AdvanceCheck::Cancelled;
+            }
+          }
+          return AdvanceCheck::Continue;
         };
       }
-      auto result = context_->backend->advance(*control->state.backend,
-                                               token_ids, fail);
+      auto result =
+          context.backend->advance(*control.state.backend, token_ids, checkpoint);
       if (result) {
-        control->state.position = result.value().position;
+        control.state.position = result.value().position;
       }
-      finish();
       return result;
     }
-    Snapshot::State& published = control->state;
-    const std::size_t page_tokens = context_->config.attention_page_tokens;
+    Snapshot::State& published = control.state;
+    const std::size_t page_tokens = context.config.attention_page_tokens;
     const std::uint64_t start = published.position;
     const std::size_t published_pages = published.pages.size();
     const std::uint64_t end = start + token_ids.size();
@@ -824,15 +1138,15 @@ Result<AdvanceResult> Runtime::advance(Branch& branch,
     published.pages.reserve(needed_pages);
 
     // A page or buffer referenced only by this branch can be updated without a
-    // copy. Owner counts can only fall while this branch is locked.
+    // copy. Owner counts can only fall while this branch is Advancing.
     const bool tail_exclusive =
         published_pages != 0 && published.pages.back().use_count() == 1;
     const bool recurrent_exclusive = published.recurrent.use_count() == 1;
 
-    std::shared_ptr<detail::TokenPage> cow_tail;
-    std::vector<std::shared_ptr<detail::TokenPage>> new_pages;
+    std::shared_ptr<TokenPage> cow_tail;
+    std::vector<std::shared_ptr<TokenPage>> new_pages;
     new_pages.reserve(needed_pages - published_pages);
-    std::shared_ptr<detail::RecurrentBuffer> fresh_recurrent;
+    std::shared_ptr<RecurrentBuffer> fresh_recurrent;
     std::vector<std::int64_t> working;
     std::span<std::int64_t> recurrent_values;
     std::uint64_t copied_bytes = 0;
@@ -848,7 +1162,7 @@ Result<AdvanceResult> Runtime::advance(Branch& branch,
         } else {
           // First independent mutation of shared recurrent state: copy it.
           fresh_recurrent =
-              allocate_recurrent(*context_, published.recurrent->values);
+              allocate_recurrent(context, published.recurrent->values);
           recurrent_values = fresh_recurrent->values;
           copied_bytes += static_cast<std::uint64_t>(recurrent_values.size()) *
                           sizeof(std::int64_t);
@@ -856,7 +1170,7 @@ Result<AdvanceResult> Runtime::advance(Branch& branch,
       }
       const auto page_index = static_cast<std::size_t>(position / page_tokens);
       const auto slot = static_cast<std::size_t>(position % page_tokens);
-      detail::TokenPage* page = nullptr;
+      TokenPage* page = nullptr;
       if (page_index < published_pages) {
         // Only the published tail page can still have free slots.
         if (tail_exclusive) {
@@ -864,7 +1178,7 @@ Result<AdvanceResult> Runtime::advance(Branch& branch,
         } else {
           if (!cow_tail) {
             const auto filled = static_cast<std::size_t>(start % page_tokens);
-            cow_tail = allocate_page(*context_);
+            cow_tail = allocate_page(context);
             std::copy_n(published.pages.back()->tokens.begin(), filled,
                         cow_tail->tokens.begin());
             copied_bytes +=
@@ -875,7 +1189,7 @@ Result<AdvanceResult> Runtime::advance(Branch& branch,
       } else {
         const std::size_t staged_index = page_index - published_pages;
         if (staged_index == new_pages.size()) {
-          new_pages.push_back(allocate_page(*context_));
+          new_pages.push_back(allocate_page(context));
         }
         page = new_pages[staged_index].get();
       }
@@ -883,9 +1197,14 @@ Result<AdvanceResult> Runtime::advance(Branch& branch,
       apply_token(recurrent_values, rng_state, position, token);
       ++position;
       ++applied_tokens;
-      if (context_->config.test_hooks &&
-          context_->config.test_hooks->fail_after_token_count(applied_tokens)) {
+      if (hooks && hooks->fail_after_token_count(applied_tokens)) {
         throw std::bad_alloc();
+      }
+      if (operation != nullptr) {
+        pause(*operation, AsyncPoint::AfterTokens, applied_tokens);
+        if (operation->cancel_requested.load(std::memory_order_acquire)) {
+          throw AdvanceCancelled();
+        }
       }
     }
 
@@ -895,9 +1214,10 @@ Result<AdvanceResult> Runtime::advance(Branch& branch,
             : std::span<const std::int64_t>(recurrent_values);
     AdvanceResult result{
         position,
-        logits_for(position, rng_state, final_recurrent, context_->config)};
+        logits_for(position, rng_state, final_recurrent, context.config)};
 
-    // Publish attention, recurrent, and scalar state at the same boundary.
+    // Commit: publish attention, recurrent, and scalar state at the same
+    // boundary. Nothing below can fail or be cancelled.
     if (cow_tail) {
       published.pages.back() = std::move(cow_tail);
     }
@@ -912,24 +1232,227 @@ Result<AdvanceResult> Runtime::advance(Branch& branch,
     }
     published.position = position;
     published.rng_state = rng_state;
-    context_->ledger.record_copy(detail::CopyKind::Mutation, copied_bytes);
-    finish();
+    context.ledger.record_copy(CopyKind::Mutation, copied_bytes);
     return result;
-  } catch (const detail::BudgetExhausted&) {
-    finish();
+  } catch (const AdvanceCancelled&) {
+    return cancelled_error("before it committed");
+  } catch (const BudgetExhausted&) {
     return make_error(ErrorCode::ResourceExhausted,
                       "memory budget exceeded by the advanced branch state");
   } catch (const std::bad_alloc&) {
-    finish();
     return make_error(ErrorCode::ResourceExhausted,
                       "unable to allocate the advanced branch state");
   } catch (const std::exception& exception) {
-    finish();
     return make_error(ErrorCode::InternalFailure,
-                      std::string("reference advance failed: ") + exception.what());
+                      std::string("advance failed: ") + exception.what());
   } catch (...) {
-    finish();
-    return make_error(ErrorCode::InternalFailure, "reference advance failed");
+    return make_error(ErrorCode::InternalFailure, "advance failed");
+  }
+}
+
+void detail::OperationRunner::pause(OperationState& operation,
+                                    AsyncPoint point,
+                                    std::size_t token_count) noexcept {
+  if (!operation.hooks) {
+    return;
+  }
+  TestHooks::State& hooks = *operation.hooks->state_;
+  try {
+    std::unique_lock lock(hooks.mutex);
+    if (hooks.async_armed != point ||
+        (point == AsyncPoint::AfterTokens &&
+         hooks.async_armed_tokens != token_count)) {
+      return;
+    }
+    hooks.async_armed = AsyncPoint::None;
+    hooks.async_reached = true;
+    hooks.condition.notify_all();
+    hooks.condition.wait(lock, [&] {
+      return hooks.async_resume ||
+             operation.cancel_requested.load(std::memory_order_acquire);
+    });
+    hooks.async_resume = false;
+  } catch (const std::system_error&) {
+    // A test pause that cannot wait simply does not pause.
+  }
+}
+
+void detail::OperationRunner::request_cancel(
+    OperationState& operation) noexcept {
+  operation.cancel_requested.store(true, std::memory_order_release);
+  if (operation.hooks) {
+    TestHooks::State& hooks = *operation.hooks->state_;
+    try {
+      // Taking the mutex orders the flag with a pause that is about to wait.
+      std::lock_guard lock(hooks.mutex);
+    } catch (const std::system_error&) {
+    }
+    hooks.condition.notify_all();
+  }
+}
+
+void detail::OperationRunner::complete(OperationState& operation,
+                                       Result<AdvanceResult> result) noexcept {
+  std::shared_ptr<Control> control;
+  {
+    std::lock_guard lock(operation.mutex);
+    control = std::move(operation.control);
+  }
+  // The branch is Ready before anyone can see the operation finished, so a
+  // caller that waited can use the branch at once.
+  if (control) {
+    finish(*control->context, *control);
+  }
+  OperationStatus status = OperationStatus::Succeeded;
+  if (!result) {
+    status = result.error().code == ErrorCode::Cancelled
+                 ? OperationStatus::Cancelled
+                 : OperationStatus::Failed;
+  }
+  {
+    std::lock_guard lock(operation.mutex);
+    operation.result.emplace(std::move(result));
+    operation.done = true;
+    operation.tokens = std::vector<TokenId>{};
+    operation.status.store(status, std::memory_order_release);
+  }
+  operation.done_condition.notify_all();
+}
+
+bool detail::OperationRunner::cancel_pending(
+    OperationState& operation) noexcept {
+  {
+    std::lock_guard lock(operation.mutex);
+    if (operation.claimed) {
+      return false;
+    }
+    operation.claimed = true;
+  }
+  complete(operation, cancelled_error("before it started"));
+  return true;
+}
+
+void detail::OperationRunner::run(
+    const std::shared_ptr<OperationState>& operation) noexcept {
+  std::shared_ptr<Control> control;
+  {
+    std::lock_guard lock(operation->mutex);
+    if (operation->claimed) {
+      return;
+    }
+    operation->claimed = true;
+    operation->status.store(OperationStatus::Running,
+                            std::memory_order_release);
+    control = operation->control;
+  }
+  std::optional<Result<AdvanceResult>> result;
+  pause(*operation, AsyncPoint::BeforeStart, 0);
+  if (operation->cancel_requested.load(std::memory_order_acquire)) {
+    result.emplace(cancelled_error("before it started"));
+  } else {
+    try {
+      result.emplace(execute(*control->context, *control, operation->tokens,
+                             operation.get()));
+    } catch (...) {
+      // execute reports every failure as an error; this is defensive.
+      result.emplace(make_error(ErrorCode::InternalFailure, "advance failed"));
+    }
+    if (*result) {
+      // Committed: a cancel from here on has no effect.
+      pause(*operation, AsyncPoint::AfterCommit, 0);
+    }
+  }
+  control.reset();
+  complete(*operation, std::move(*result));
+}
+
+Result<AdvanceResult> Runtime::advance(Branch& branch,
+                                       std::span<const TokenId> token_ids) const {
+  auto begun = detail::OperationRunner::begin(context_, branch, token_ids);
+  if (!begun) {
+    return begun.error();
+  }
+  const auto control = std::move(begun).value();
+  auto result =
+      detail::OperationRunner::execute(*context_, *control, token_ids, nullptr);
+  detail::OperationRunner::finish(*context_, *control);
+  return result;
+}
+
+Result<Operation> Runtime::advance_async(
+    Branch& branch,
+    std::span<const TokenId> token_ids) const {
+  return detail::OperationRunner::submit(context_, branch, token_ids);
+}
+
+Result<Operation> detail::OperationRunner::submit(
+    const std::shared_ptr<RuntimeContext>& context,
+    const Branch& branch,
+    std::span<const TokenId> token_ids) {
+  if (!context) {
+    return make_error(ErrorCode::InvalidHandle, "runtime is not initialized");
+  }
+  std::shared_ptr<OperationState> operation;
+  try {
+    operation = std::make_shared<OperationState>();
+    operation->tokens.assign(token_ids.begin(), token_ids.end());
+    operation->hooks = context->config.test_hooks;
+  } catch (const std::bad_alloc&) {
+    return make_error(ErrorCode::ResourceExhausted,
+                      "unable to allocate the asynchronous operation");
+  }
+  auto begun = begin(context, branch, operation->tokens);
+  if (!begun) {
+    return begun.error();
+  }
+  operation->control = std::move(begun).value();
+
+  std::optional<Error> failure;
+  try {
+    if (!context->executor.submit(operation)) {
+      failure = make_error(ErrorCode::InvalidHandle, "runtime is shut down");
+    }
+  } catch (const std::system_error&) {
+    failure = make_error(ErrorCode::ResourceExhausted,
+                         "unable to start an asynchronous worker thread");
+  } catch (const std::bad_alloc&) {
+    failure = make_error(ErrorCode::ResourceExhausted,
+                         "unable to queue the asynchronous operation");
+  }
+  if (failure) {
+    // Nothing ran: hand the branch back unchanged.
+    finish(*context, *operation->control);
+    return std::move(*failure);
+  }
+  return Operation(std::move(operation));
+}
+
+OperationStatus Operation::status() const noexcept {
+  if (!state_) {
+    return OperationStatus::Failed;
+  }
+  return state_->status.load(std::memory_order_acquire);
+}
+
+void Operation::cancel() noexcept {
+  if (!state_) {
+    return;
+  }
+  detail::OperationRunner::request_cancel(*state_);
+  detail::OperationRunner::cancel_pending(*state_);
+}
+
+Result<AdvanceResult> Operation::wait() const {
+  if (!state_) {
+    return make_error(ErrorCode::InvalidHandle, "operation handle is empty");
+  }
+  std::unique_lock lock(state_->mutex);
+  state_->done_condition.wait(lock, [this] { return state_->done; });
+  try {
+    return *state_->result;
+  } catch (const std::bad_alloc&) {
+    return make_error(ErrorCode::ResourceExhausted,
+                      "unable to copy the operation result");
   }
 }
 
@@ -951,9 +1474,11 @@ Result<std::optional<Snapshot>> Runtime::discard_or_keep(
     return make_error(ErrorCode::WrongRuntime,
                       "branch belongs to a different runtime");
   }
+  // Declared before the lock so the released storage is freed after unlock.
+  Snapshot::State released;
   std::unique_lock lock(control->mutex, std::try_to_lock);
   if (!lock.owns_lock()) {
-    return make_error(ErrorCode::Busy, "branch has a mutating operation in progress");
+    return make_error(ErrorCode::Busy, "branch is in use by another call");
   }
   {
     std::lock_guard registry_lock(context_->registry_mutex);
@@ -967,7 +1492,7 @@ Result<std::optional<Snapshot>> Runtime::discard_or_keep(
     }
   }
   if (control->status != Branch::Control::Status::Ready) {
-    return make_error(ErrorCode::Busy, "branch is not at a completed boundary");
+    return make_error(ErrorCode::Busy, "branch has an advance in progress");
   }
 
   std::optional<Snapshot> kept;
@@ -1016,9 +1541,10 @@ Result<std::optional<Snapshot>> Runtime::discard_or_keep(
         }
       }
     }
-    // There can be no submitted operation in this synchronous runtime once
-    // the branch mutex is held. Clearing the mutable copy releases its eager
-    // storage after logical invalidation.
+    // The branch is Ready, so no advance holds its state. Clearing the
+    // mutable copy releases its storage after logical invalidation, once the
+    // branch mutex is released.
+    released = std::move(control->state);
     control->state = Snapshot::State{};
     branch.active_ = false;
     return kept;

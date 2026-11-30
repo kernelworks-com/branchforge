@@ -25,11 +25,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <exception>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <optional>
 #include <random>
 #include <span>
@@ -46,6 +48,7 @@ using branchforge::Branch;
 using branchforge::BranchDecision;
 using branchforge::ErrorCode;
 using branchforge::LlamaCppConfig;
+using branchforge::Operation;
 using branchforge::Runtime;
 using branchforge::Snapshot;
 using branchforge::TestHooks;
@@ -689,6 +692,233 @@ void test_configuration_errors() {
                 ErrorCode::InvalidArgument, "threads 0");
 }
 
+// --- Asynchronous advances. -----------------------------------------------
+
+Runtime make_hooked_runtime(const std::shared_ptr<TestHooks>& hooks,
+                            std::uint32_t max_states) {
+  return take(branchforge::detail::create_llama_cpp_runtime_with_hooks(
+                  config(max_states), hooks),
+              "runtime with hooks");
+}
+
+Logits wait_logits(branchforge::Result<Operation>&& submitted,
+                   const std::string& context) {
+  Operation operation = take(std::move(submitted), context + ": submit");
+  return take(operation.wait(), context + ": wait").logits;
+}
+
+// Branch-local calls only: while an operation is paused inside the engine
+// it holds the engine lock, so calls that use the engine would wait.
+void require_busy(const Runtime& runtime, Branch& branch, const std::string& context) {
+  require_error(runtime.advance(branch, Tokens{5}), ErrorCode::Busy,
+                context + ": advance");
+  require_error(runtime.advance_async(branch, Tokens{5}), ErrorCode::Busy,
+                context + ": advance_async");
+  require_error(runtime.discard_or_keep(branch, BranchDecision::Keep),
+                ErrorCode::Busy, context + ": KEEP");
+  require_error(runtime.discard_or_keep(branch, BranchDecision::Discard),
+                ErrorCode::Busy, context + ": DISCARD");
+  require_error(runtime.inspect(branch), ErrorCode::Busy, context + ": inspect");
+}
+
+void test_async_matches_sync() {
+  const Schedule schedule{make_tokens(81, 14), make_tokens(82, 6), Tokens{9}};
+  Runtime runtime = make_runtime(4);
+  const Snapshot root = take(runtime.root_snapshot(), "root");
+  Branch branch = take(runtime.fork(root), "fork");
+  for (std::size_t call = 0; call < schedule.size(); ++call) {
+    require_same(wait_logits(runtime.advance_async(branch, schedule[call]),
+                             "async call"),
+                 replay(schedule)[call], "async call " + std::to_string(call));
+  }
+  require_history(runtime, branch, concat(schedule), "async history");
+}
+
+// Cancellation before start, between engine chunks, after the last chunk
+// (the last check before the commit) and after the commit.
+void test_async_cancel_and_retry() {
+  const Tokens prefix = make_tokens(91, 12);
+  const Tokens big = make_tokens(92, 600);
+  const Logits expected = replay({prefix, big})[1];
+  auto hooks = std::make_shared<TestHooks>();
+  Runtime runtime = make_hooked_runtime(hooks, 4);
+  const Snapshot root = take(runtime.root_snapshot(), "root");
+
+  enum class Point { BeforeStart, AfterFirstChunk, AfterLastChunk, AfterCommit };
+  for (const Point point : {Point::BeforeStart, Point::AfterFirstChunk,
+                            Point::AfterLastChunk, Point::AfterCommit}) {
+    const std::string context =
+        "async cancel point " + std::to_string(static_cast<int>(point));
+    Branch branch = branch_with(runtime, root, {prefix});
+    const Logits at_prefix =
+        take(runtime.advance(branch, Tokens{}), context + ": boundary").logits;
+    const auto bytes_before = runtime.memory_stats().engine_state_bytes;
+    switch (point) {
+      case Point::BeforeStart:
+        hooks->pause_next_async_before_start();
+        break;
+      case Point::AfterFirstChunk:
+        hooks->pause_next_async_after_tokens(512);
+        break;
+      case Point::AfterLastChunk:
+        hooks->pause_next_async_after_tokens(big.size());
+        break;
+      case Point::AfterCommit:
+        hooks->pause_next_async_after_commit();
+        break;
+    }
+    Operation operation = take(runtime.advance_async(branch, big), context);
+    hooks->wait_until_async_paused();
+    require(operation.status() == branchforge::OperationStatus::Running,
+            context + ": status while paused");
+    require_busy(runtime, branch, context);
+    if (point == Point::BeforeStart || point == Point::AfterCommit) {
+      // The engine lock is free here: other states keep working.
+      Branch sibling = take(runtime.fork(root), context + ": sibling fork");
+      require_same(advance(runtime, sibling, prefix, context + ": sibling"),
+                   replay({prefix})[0], context + ": sibling");
+      require(take(runtime.inspect(root), context + ": root").position == 0,
+              context + ": root snapshot changed");
+    }
+    operation.cancel();
+    const auto result = operation.wait();
+    operation.cancel();
+    if (point == Point::AfterCommit) {
+      require(result.has_value(), context + ": committed advance must succeed");
+      require(operation.status() == branchforge::OperationStatus::Succeeded,
+              context + ": status");
+      require_same(result.value().logits, expected, context);
+      require_history(runtime, branch, concat({prefix, big}), context);
+    } else {
+      require_error(result, ErrorCode::Cancelled, context);
+      require(operation.status() == branchforge::OperationStatus::Cancelled,
+              context + ": status");
+      require_history(runtime, branch, prefix, context + ": rolled back");
+      require_same(take(runtime.advance(branch, Tokens{}), context).logits,
+                   at_prefix, context + ": boundary after cancel");
+      require(runtime.memory_stats().engine_state_bytes == bytes_before,
+              context + ": cancelled advance must release its scratch state");
+      require_same(wait_logits(runtime.advance_async(branch, big), context + ": retry"),
+                   expected, context + ": retry");
+    }
+  }
+}
+
+void test_async_failure_releases_everything() {
+  const Tokens prefix = make_tokens(101, 10);
+  const Tokens big = make_tokens(102, 600);
+  auto hooks = std::make_shared<TestHooks>();
+  Runtime runtime = make_hooked_runtime(hooks, 4);
+  const Snapshot root = take(runtime.root_snapshot(), "root");
+  Branch branch = branch_with(runtime, root, {prefix});
+  const auto bytes_before = runtime.memory_stats().engine_state_bytes;
+
+  hooks->fail_next_advance_after_tokens(512);
+  Operation operation = take(runtime.advance_async(branch, big), "failing submit");
+  require_error(operation.wait(), ErrorCode::ResourceExhausted, "async failure");
+  require(operation.status() == branchforge::OperationStatus::Failed,
+          "failure status");
+  require_history(runtime, branch, prefix, "after async failure");
+  require(runtime.memory_stats().engine_state_bytes == bytes_before,
+          "failed async advance must release its scratch state");
+
+  // No state slot leaked: root and branch hold two of four.
+  Branch third = take(runtime.fork(root), "third state");
+  Branch fourth = take(runtime.fork(root), "fourth state");
+  require_error(runtime.fork(root), ErrorCode::ResourceExhausted,
+                "fifth state must not fit");
+  take(runtime.discard_or_keep(fourth, BranchDecision::Discard), "discard fourth");
+  require_same(wait_logits(runtime.advance_async(branch, big), "retry"),
+               replay({prefix, big})[1], "retry after async failure");
+}
+
+void test_async_runtime_destroyed_with_operations() {
+  const Tokens big = make_tokens(111, 600);
+  auto hooks = std::make_shared<TestHooks>();
+  auto runtime = std::make_unique<Runtime>(make_hooked_runtime(hooks, 4));
+  const Snapshot root = take(runtime->root_snapshot(), "root");
+  Branch running_branch = take(runtime->fork(root), "running fork");
+  Branch queued_branch = take(runtime->fork(root), "queued fork");
+  Branch done_branch = take(runtime->fork(root), "done fork");
+  Operation done = take(runtime->advance_async(done_branch, Tokens{5, 6}), "done");
+  take(done.wait(), "done wait");
+  hooks->pause_next_async_after_tokens(512);
+  Operation running = take(runtime->advance_async(running_branch, big), "running");
+  hooks->wait_until_async_paused();
+  Operation queued = take(runtime->advance_async(queued_branch, Tokens{7}), "queued");
+  runtime.reset();
+  require_error(running.wait(), ErrorCode::Cancelled, "running after destruction");
+  require_error(queued.wait(), ErrorCode::Cancelled, "queued after destruction");
+  require_same(take(done.wait(), "done after destruction").logits,
+               replay({Tokens{5, 6}})[0], "done after destruction");
+  // Branch and snapshot handles are released after their runtime.
+}
+
+// Two threads submit asynchronous advances on their own branches; the
+// runtime's worker runs them one at a time against the shared engine.
+void test_async_from_several_threads() {
+  constexpr std::size_t kThreads = 2;
+  constexpr std::size_t kBranches = 2;
+  constexpr std::size_t kSteps = 12;
+  Runtime runtime = make_runtime(kThreads * kBranches + 1);
+  const Snapshot root = take(runtime.root_snapshot(), "root");
+  std::vector<std::vector<Branch>> branches(kThreads);
+  std::vector<std::vector<Schedule>> schedules(kThreads,
+                                               std::vector<Schedule>(kBranches));
+  std::vector<std::vector<Logits>> last(kThreads, std::vector<Logits>(kBranches));
+  for (std::size_t thread = 0; thread < kThreads; ++thread) {
+    for (std::size_t index = 0; index < kBranches; ++index) {
+      branches[thread].push_back(take(runtime.fork(root), "fork"));
+      const Tokens tokens = make_tokens(400 + thread * 10 + index, kSteps * 2);
+      for (std::size_t step = 0; step < kSteps; ++step) {
+        schedules[thread][index].push_back(
+            Tokens(tokens.begin() + static_cast<std::ptrdiff_t>(step * 2),
+                   tokens.begin() + static_cast<std::ptrdiff_t>(step * 2 + 2)));
+      }
+    }
+  }
+  std::vector<std::string> failures(kThreads);
+  std::vector<std::thread> threads;
+  for (std::size_t thread = 0; thread < kThreads; ++thread) {
+    threads.emplace_back([&, thread] {
+      for (std::size_t step = 0; step < kSteps; ++step) {
+        std::vector<Operation> operations;
+        for (std::size_t index = 0; index < kBranches; ++index) {
+          auto submitted = runtime.advance_async(branches[thread][index],
+                                                 schedules[thread][index][step]);
+          if (!submitted) {
+            failures[thread] = submitted.error().message;
+            return;
+          }
+          operations.push_back(std::move(submitted).value());
+        }
+        for (std::size_t index = 0; index < kBranches; ++index) {
+          auto result = operations[index].wait();
+          if (!result) {
+            failures[thread] = result.error().message;
+            return;
+          }
+          last[thread][index] = std::move(result.value().logits);
+        }
+      }
+    });
+  }
+  for (auto& thread : threads) {
+    thread.join();
+  }
+  for (std::size_t thread = 0; thread < kThreads; ++thread) {
+    require(failures[thread].empty(), "async thread failed: " + failures[thread]);
+    for (std::size_t index = 0; index < kBranches; ++index) {
+      require_history(runtime, branches[thread][index],
+                      concat(schedules[thread][index]), "async thread branch");
+      if (!g_unified) {
+        require_same(last[thread][index], replay_last(schedules[thread][index]),
+                     "async thread branch");
+      }
+    }
+  }
+}
+
 }  // namespace
 
 // Every state slot is in use and every state owns its own engine sequence
@@ -792,6 +1022,11 @@ int main(int argc, char** argv) {
       test_busy();
       test_concurrent_advances_with_all_slots_in_use();
       test_configuration_errors();
+      test_async_matches_sync();
+      test_async_cancel_and_retry();
+      test_async_failure_releases_everything();
+      test_async_runtime_destroyed_with_operations();
+      test_async_from_several_threads();
     } catch (const std::exception& exception) {
       std::cerr << "branchforge_llama_cpp_tests (" << mode
                 << "): " << exception.what() << '\n';

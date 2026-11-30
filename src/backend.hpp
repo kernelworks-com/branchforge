@@ -23,10 +23,21 @@ class BackendState {
   virtual ~BackendState() = default;
 };
 
+// What a backend does after a checkpoint of an advance.
+enum class AdvanceCheck {
+  Continue,
+  // Fail with ResourceExhausted (failure-injection tests only).
+  InjectedFailure,
+  // Stop and fail with ErrorCode::Cancelled.
+  Cancelled,
+};
+
 // Called by a backend after it has applied `token_count` tokens of the
-// current advance; returning true makes the advance fail with
-// ResourceExhausted. Used only for failure-injection tests.
-using AdvanceFailurePoint = std::function<bool(std::size_t token_count)>;
+// current advance to its staged state, and before it publishes anything.
+// A backend that applies tokens in chunks calls it after each chunk. Every
+// result other than Continue makes the advance fail with the branch
+// unchanged. May block (test pause points).
+using AdvanceCheckpoint = std::function<AdvanceCheck(std::size_t token_count)>;
 
 class Backend {
  public:
@@ -44,10 +55,13 @@ class Backend {
 
   // Applies `tokens` (already validated against vocabulary and position
   // limits) to `state`. On success `state` is at the new boundary; on any
-  // failure it is unchanged. `tokens` may be empty.
+  // failure, including a checkpoint that stops the advance, it is unchanged.
+  // `tokens` may be empty. `checkpoint` may be empty. The runtime calls this
+  // for one state from one thread at a time, but may call it for different
+  // states from several threads at once.
   virtual Result<AdvanceResult> advance(BackendState& state,
                                         std::span<const TokenId> tokens,
-                                        const AdvanceFailurePoint& fail) = 0;
+                                        const AdvanceCheckpoint& checkpoint) = 0;
 
   [[nodiscard]] virtual StateView view(const BackendState& state) const = 0;
 
