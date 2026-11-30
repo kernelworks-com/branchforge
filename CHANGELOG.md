@@ -7,6 +7,34 @@ package accepts only requests for the same major and minor version.
 
 ## [Unreleased]
 
+### Added
+
+- `Runtime::advance_async(branch, tokens)` returning a move-only `Operation`
+  with `wait()`, `cancel()` and `status()` (`OperationStatus`: Pending,
+  Running, Succeeded, Failed, Cancelled). The synchronous API is unchanged.
+  While an operation is outstanding, every other call on its branch returns
+  `Busy`. Cancellation is cooperative (before start, then after each token,
+  or after each llama.cpp chunk) and rolls the branch back to its prior
+  boundary; a cancel after the commit has no effect. Works with the
+  reference model and the llama.cpp backend.
+- `ErrorCode::Cancelled`, appended after the existing values.
+- `Config::async_worker_threads` (default 1): worker threads owned by the
+  runtime, started on the first `advance_async`. Destroying or
+  move-assigning over a runtime cancels its unfinished operations and joins
+  the threads.
+- `TestHooks` pause points for asynchronous advances (before start, after a
+  given token count, after commit) and the `branchforge_async_tests` suite.
+
+### Changed
+
+- The `branchforge` target now links `Threads::Threads`; the installed CMake
+  package finds the thread library with `find_dependency(Threads)`.
+- A synchronous `advance` no longer holds the branch lock while it computes.
+  Other calls on that branch still return `Busy`, as before. Destroying a
+  `Branch` handle now waits for the branch's short internal lock instead of
+  trying it once; before, a handle destroyed while another thread held that
+  lock (for example during `inspect`) could leave the branch unreleased.
+
 ## [0.2.0] - 2026-11-30
 
 ### Added

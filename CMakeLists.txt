@@ -11,6 +11,8 @@ add_library(branchforge STATIC
 )
 
 target_compile_features(branchforge PUBLIC cxx_std_20)
+# Runtime::advance_async runs on worker threads owned by the runtime.
+target_link_libraries(branchforge PUBLIC Threads::Threads)
 target_include_directories(branchforge
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -34,6 +36,10 @@ if(BUILD_TESTING)
   add_executable(branchforge_storage_tests tests/storage_tests.cpp)
   target_link_libraries(branchforge_storage_tests PRIVATE branchforge Threads::Threads)
   add_test(NAME branchforge_storage_tests COMMAND branchforge_storage_tests)
+
+  add_executable(branchforge_async_tests tests/async_tests.cpp)
+  target_link_libraries(branchforge_async_tests PRIVATE branchforge Threads::Threads)
+  add_test(NAME branchforge_async_tests COMMAND branchforge_async_tests)
 endif()
 
 install(TARGETS branchforge
