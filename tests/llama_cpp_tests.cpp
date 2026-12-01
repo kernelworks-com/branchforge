@@ -4,8 +4,10 @@
 //
 // Numerical contract under test: on one thread, a branched continuation gives
 // bit-identical logits to the same tokens advanced in a separate, freshly
-// created runtime with the same advance-call schedule. Nothing here checks
-// other schedules, thread counts, machines or builds.
+// created runtime with the same advance-call schedule, and a generation
+// (sample_and_advance) of k tokens equals k one-token advances with the same
+// choices. Nothing here checks other schedules, thread counts, machines or
+// builds.
 //
 // With unified_cache = true the contract holds only while each state's cache
 // cells are in position order. After other states have freed cells the engine
@@ -20,6 +22,7 @@
 #include "branchforge/branchforge.hpp"
 #include "branchforge/llama_cpp.hpp"
 #include "llama_cpp_testing.hpp"
+#include "sampler.hpp"
 #include "test_support.hpp"
 
 #include <llama.h>
@@ -45,19 +48,31 @@
 
 namespace {
 
+using branchforge::AdvanceResult;
 using branchforge::Branch;
 using branchforge::BranchDecision;
 using branchforge::ErrorCode;
 using branchforge::ForkOptions;
 using branchforge::LlamaCppConfig;
+using branchforge::MemoryStats;
 using branchforge::Operation;
 using branchforge::Runtime;
+using branchforge::SampleResult;
+using branchforge::SamplingConfig;
+using branchforge::SamplingStream;
 using branchforge::Snapshot;
+using branchforge::StateView;
 using branchforge::StreamMode;
 using branchforge::TestHooks;
 using branchforge::TokenId;
+using branchforge::detail::LlamaCppTestHooks;
+using branchforge::detail::draw_value;
+using branchforge::detail::sample_token;
 using branchforge_test::require;
 using branchforge_test::require_error;
+using branchforge_test::same_model_view;
+using branchforge_test::same_stream;
+using branchforge_test::same_view;
 using branchforge_test::take;
 
 using Tokens = std::vector<TokenId>;
@@ -942,6 +957,610 @@ void test_async_from_several_threads() {
   }
 }
 
+// --- Generation (sample_and_advance). --------------------------------------
+//
+// The oracle is the public-API loop in the same process: logits from
+// advance(branch, {}), one token from the sampling kernel with the next draw
+// of the branch's stream, then a one-token advance(branch, {token}). In the
+// per-sequence cache a generation must equal it bit for bit. It is not
+// compared with one multi-token advance, and no sampled token value is
+// hard-coded: logits, and so tokens, may differ between platforms. In the
+// unified cache only structure and atomicity are checked.
+
+SamplingConfig sampling(double temperature,
+                        std::uint32_t top_k,
+                        double top_p,
+                        std::uint32_t max_tokens,
+                        Tokens stop_tokens = {}) {
+  SamplingConfig result;
+  result.temperature = temperature;
+  result.top_k = top_k;
+  result.top_p = top_p;
+  result.max_tokens = max_tokens;
+  result.stop_tokens = std::move(stop_tokens);
+  return result;
+}
+
+// Greedy, plain temperature, and temperature with top-k and top-p.
+std::vector<SamplingConfig> sampling_configs(std::uint32_t max_tokens) {
+  return {sampling(0.0, 0, 1.0, max_tokens), sampling(1.0, 0, 1.0, max_tokens),
+          sampling(0.8, 20, 0.9, max_tokens), sampling(1.5, 0, 0.7, max_tokens)};
+}
+
+const ForkOptions kClone{StreamMode::Clone, 0};
+
+StateView view_of(const Runtime& runtime,
+                  const Branch& branch,
+                  const std::string& context) {
+  return take(runtime.inspect(branch), context + ": inspect");
+}
+
+Logits boundary(const Runtime& runtime, Branch& branch, const std::string& context) {
+  return take(runtime.advance(branch, Tokens{}), context + ": boundary").logits;
+}
+
+bool same_stats(const MemoryStats& a, const MemoryStats& b) {
+  return a.live_attention_pages == b.live_attention_pages &&
+         a.live_attention_bytes == b.live_attention_bytes &&
+         a.live_recurrent_buffers == b.live_recurrent_buffers &&
+         a.live_recurrent_bytes == b.live_recurrent_bytes &&
+         a.shared_bytes == b.shared_bytes &&
+         a.fork_copied_bytes == b.fork_copied_bytes &&
+         a.keep_copied_bytes == b.keep_copied_bytes &&
+         a.mutation_copied_bytes == b.mutation_copied_bytes &&
+         a.allocations == b.allocations && a.frees == b.frees &&
+         a.engine_state_bytes == b.engine_state_bytes &&
+         a.live_window_buffers == b.live_window_buffers &&
+         a.live_window_bytes == b.live_window_bytes;
+}
+
+struct LoopResult {
+  SampleResult result;
+  SamplingStream stream;
+};
+
+// The public-API loop described above, starting from `stream`.
+LoopResult public_loop(const Runtime& runtime,
+                       Branch& branch,
+                       SamplingStream stream,
+                       const SamplingConfig& config) {
+  LoopResult out;
+  AdvanceResult current =
+      take(runtime.advance(branch, Tokens{}), "loop logits");
+  for (std::uint32_t step = 0; step < config.max_tokens; ++step) {
+    const std::uint64_t r = draw_value(stream);
+    ++stream.draws;
+    TokenId token = 0;
+    require(sample_token(current.logits, config, r, token),
+            "kernel rejected the loop logits");
+    if (std::find(config.stop_tokens.begin(), config.stop_tokens.end(),
+                  token) != config.stop_tokens.end()) {
+      out.result.stop_token = token;
+      break;
+    }
+    out.result.tokens.push_back(token);
+    current = take(runtime.advance(branch, Tokens{token}), "loop advance");
+  }
+  out.result.position = current.position;
+  out.result.logits = std::move(current.logits);
+  out.stream = stream;
+  return out;
+}
+
+// One-token-per-call schedule: `prefix` as one call, then each token alone.
+Schedule one_token_schedule(const Tokens& prefix, const Tokens& tokens) {
+  Schedule schedule{prefix};
+  for (const TokenId token : tokens) {
+    schedule.push_back(Tokens{token});
+  }
+  return schedule;
+}
+
+// `generated` (from `branch`) equals `expected` (from `oracle`, whose stream
+// the loop tracked) bit for bit: tokens, stop token, position, logits, the
+// model view and the sampling stream.
+void require_same_generation(const Runtime& runtime,
+                             const SampleResult& generated,
+                             const Branch& branch,
+                             const LoopResult& expected,
+                             const Branch& oracle,
+                             const std::string& context) {
+  require(generated.tokens == expected.result.tokens,
+          context + ": tokens differ from the one-token loop");
+  require(generated.stop_token == expected.result.stop_token,
+          context + ": stop token differs from the one-token loop");
+  require(generated.position == expected.result.position,
+          context + ": position differs from the one-token loop");
+  require(generated.logits.size() == expected.result.logits.size() &&
+              (generated.logits.empty() ||
+               same_bits(generated.logits, expected.result.logits)),
+          context + ": logits are not bit-identical to the one-token loop");
+  const StateView got = view_of(runtime, branch, context);
+  const StateView want = view_of(runtime, oracle, context + " oracle");
+  require(same_model_view(got, want),
+          context + ": branch view differs from the one-token loop");
+  require(same_stream(got.sampling, expected.stream),
+          context + ": sampling stream differs from the one-token loop");
+}
+
+// A branch at the end of `prefix`, kept as a snapshot.
+Snapshot prefix_snapshot(const Runtime& runtime, const Tokens& prefix) {
+  const Snapshot root = take(runtime.root_snapshot(), "root");
+  Branch trunk = branch_with(runtime, root, {prefix});
+  return keep(runtime, trunk);
+}
+
+void test_generation_matches_one_token_loop() {
+  const Tokens prefix = make_tokens(201, 12);
+  constexpr std::uint32_t kTokens = 16;
+  Runtime runtime = make_runtime(6);
+  const Snapshot start = prefix_snapshot(runtime, prefix);
+  std::size_t varied_configs = 0;
+  int index = 0;
+  for (const SamplingConfig& config : sampling_configs(kTokens)) {
+    const std::string context = "generation config " + std::to_string(index++);
+    Branch branch = take(runtime.fork(start, kClone), context + ": fork");
+    const SamplingStream stream = view_of(runtime, branch, context).sampling;
+    const SampleResult generated =
+        take(runtime.sample_and_advance(branch, config), context);
+    require(generated.tokens.size() == kTokens && !generated.stop_token,
+            context + ": expected max_tokens tokens");
+    Tokens history = prefix;
+    history.insert(history.end(), generated.tokens.begin(),
+                   generated.tokens.end());
+    require_history(runtime, branch, history, context);
+    require(view_of(runtime, branch, context).sampling.draws ==
+                stream.draws + kTokens,
+            context + ": one draw per sampled token");
+    require(boundary(runtime, branch, context) == generated.logits,
+            context + ": stored logits differ from the result");
+    Tokens distinct = generated.tokens;
+    std::sort(distinct.begin(), distinct.end());
+    varied_configs +=
+        std::unique(distinct.begin(), distinct.end()) - distinct.begin() > 2;
+
+    // N calls of one token give the same generation as one call of N.
+    Branch ones = take(runtime.fork(start, kClone), context + ": fork ones");
+    SampleResult last;
+    Tokens one_by_one;
+    for (std::uint32_t step = 0; step < kTokens; ++step) {
+      SamplingConfig one = config;
+      one.max_tokens = 1;
+      last = take(runtime.sample_and_advance(ones, one), context + ": one");
+      one_by_one.insert(one_by_one.end(), last.tokens.begin(), last.tokens.end());
+    }
+    if (g_unified) {
+      require_history(runtime, ones, concat({prefix, one_by_one}),
+                      context + ": ones");
+      require(view_of(runtime, ones, context).sampling.draws ==
+                  stream.draws + kTokens,
+              context + ": ones draws");
+      continue;
+    }
+    require(one_by_one == generated.tokens,
+            context + ": N calls of 1 differ from 1 call of N");
+    require_same(last.logits, generated.logits, context + ": N calls of 1");
+    require(same_view(view_of(runtime, ones, context),
+                      view_of(runtime, branch, context)),
+            context + ": N calls of 1 leave another view");
+
+    // The public one-token loop on a Clone sibling.
+    Branch oracle = take(runtime.fork(start, kClone), context + ": fork oracle");
+    const LoopResult expected = public_loop(runtime, oracle, stream, config);
+    require_same_generation(runtime, generated, branch, expected, oracle, context);
+    // And a straight one-token-per-call replay in a fresh runtime.
+    require_same(generated.logits,
+                 replay_last(one_token_schedule(prefix, generated.tokens)),
+                 context + ": fresh one-token replay");
+    take(runtime.discard_or_keep(oracle, BranchDecision::Discard), "discard");
+    take(runtime.discard_or_keep(ones, BranchDecision::Discard), "discard");
+    take(runtime.discard_or_keep(branch, BranchDecision::Discard), "discard");
+  }
+  require(varied_configs >= 2,
+          "control: sampled generations should not all repeat one token");
+}
+
+void test_generation_stop_tokens_and_zero() {
+  const Tokens prefix = make_tokens(211, 12);
+  constexpr std::uint32_t kTokens = 12;
+  Runtime runtime = make_runtime(6);
+  const Snapshot start = prefix_snapshot(runtime, prefix);
+  const SamplingConfig config = sampling(1.0, 0, 1.0, kTokens);
+
+  Branch first = take(runtime.fork(start, kClone), "first run");
+  const Tokens free_run = take(runtime.sample_and_advance(first, config), "first run").tokens;
+  take(runtime.discard_or_keep(first, BranchDecision::Discard), "discard");
+  // A stop token that first occurs in the middle of the free run, and the
+  // first token of the run (a stop at the very first choice).
+  std::size_t stop_at = free_run.size() / 2;
+  while (stop_at > 0 &&
+         std::find(free_run.begin(),
+                   free_run.begin() + static_cast<std::ptrdiff_t>(stop_at),
+                   free_run[stop_at]) !=
+             free_run.begin() + static_cast<std::ptrdiff_t>(stop_at)) {
+    --stop_at;
+  }
+  // In the unified cache a rerun need not reproduce the free run past the
+  // first choice, which reads the stored logits.
+  std::vector<std::size_t> stops{std::size_t{0}};
+  if (!g_unified) {
+    require(stop_at > 0, "control: no token first occurs mid-run");
+    stops.push_back(stop_at);
+  }
+  for (const std::size_t at : stops) {
+    const std::string context = "stop token at " + std::to_string(at);
+    SamplingConfig stopping = config;
+    stopping.stop_tokens = {free_run[at]};
+    Branch branch = take(runtime.fork(start, kClone), context);
+    const StateView before = view_of(runtime, branch, context);
+    const Logits at_start = boundary(runtime, branch, context);
+    const MemoryStats stats_before = runtime.memory_stats();
+    const SampleResult generated =
+        take(runtime.sample_and_advance(branch, stopping), context);
+    require(generated.stop_token == free_run[at], context + ": stop token");
+    require(generated.tokens ==
+                Tokens(free_run.begin(),
+                       free_run.begin() + static_cast<std::ptrdiff_t>(at)),
+            context + ": tokens before the stop token");
+    require(generated.position == prefix.size() + at, context + ": position");
+    const StateView after = view_of(runtime, branch, context);
+    require(after.sampling.draws == before.sampling.draws + at + 1,
+            context + ": the stop token consumes one draw");
+    require_history(runtime, branch, concat({prefix, generated.tokens}), context);
+    if (at == 0) {
+      require(same_model_view(after, before), context + ": boundary moved");
+      require_same(generated.logits, at_start, context + ": logits");
+      require(same_stats(runtime.memory_stats(), stats_before),
+              context + ": the scratch sequence must be released");
+    }
+    if (!g_unified) {
+      Branch oracle = take(runtime.fork(start, kClone), context + ": oracle");
+      require_same_generation(runtime, generated, branch,
+                              public_loop(runtime, oracle, before.sampling,
+                                          stopping),
+                              oracle, context);
+    }
+  }
+
+  // max_tokens 0 returns the boundary logits and changes nothing.
+  Branch branch = take(runtime.fork(start, kClone), "zero");
+  const StateView before = view_of(runtime, branch, "zero");
+  const SampleResult zero =
+      take(runtime.sample_and_advance(branch, sampling(1.0, 0, 1.0, 0)), "zero");
+  require(zero.tokens.empty() && !zero.stop_token &&
+              zero.position == prefix.size(),
+          "max_tokens 0 must not sample");
+  require_same(zero.logits, boundary(runtime, branch, "zero"), "max_tokens 0 logits");
+  require(same_view(view_of(runtime, branch, "zero"), before),
+          "max_tokens 0 changed the branch");
+
+  // The root has no logits: max_tokens >= 1 is rejected; max_tokens 0
+  // succeeds with position 0, no logits and no draw.
+  const Snapshot root = take(runtime.root_snapshot(), "root");
+  Branch at_root = take(runtime.fork(root), "fork root");
+  const StateView root_before = view_of(runtime, at_root, "root");
+  require_error(runtime.sample_and_advance(at_root, sampling(0.0, 0, 1.0, 1)),
+                ErrorCode::InvalidArgument, "generation at the root");
+  require(same_view(view_of(runtime, at_root, "root"), root_before),
+          "rejected generation changed the root branch");
+  const SampleResult root_zero =
+      take(runtime.sample_and_advance(at_root, sampling(0.0, 0, 1.0, 0)),
+           "max_tokens 0 at the root");
+  require(root_zero.position == 0 && root_zero.logits.empty() &&
+              root_zero.tokens.empty() && !root_zero.stop_token,
+          "max_tokens 0 at the root returns position 0 and no logits");
+  require(same_view(view_of(runtime, at_root, "root"), root_before),
+          "max_tokens 0 changed the root branch");
+
+  // Position limit: checked before anything runs; exactly reaching it works.
+  Runtime small = make_runtime(3, 32);
+  const Snapshot small_root = take(small.root_snapshot(), "small root");
+  Branch near_end = branch_with(small, small_root, {make_tokens(212, 28)});
+  const StateView near_before = view_of(small, near_end, "near end");
+  require_error(small.sample_and_advance(near_end, sampling(1.0, 0, 1.0, 5)),
+                ErrorCode::PositionLimit, "generation past context_tokens");
+  require(same_view(view_of(small, near_end, "near end"), near_before),
+          "rejected generation changed the branch");
+  require(take(small.sample_and_advance(near_end, sampling(1.0, 0, 1.0, 4)),
+               "generation to the limit")
+                  .position == 32,
+          "generation must reach context_tokens exactly");
+}
+
+void test_generation_streams() {
+  if (g_unified) {
+    return;  // equal generations need equal logits
+  }
+  const Tokens prefix = make_tokens(221, 12);
+  const SamplingConfig config = sampling(1.0, 0, 1.0, 12);
+  Runtime runtime = make_runtime(8);
+  const Snapshot start = prefix_snapshot(runtime, prefix);
+
+  Branch split_a = take(runtime.fork(start), "split a");
+  Branch split_b = take(runtime.fork(start), "split b");
+  const SampleResult a = take(runtime.sample_and_advance(split_a, config), "a");
+  const SampleResult b = take(runtime.sample_and_advance(split_b, config), "b");
+  require(a.tokens != b.tokens, "Split children sampled the same continuation");
+
+  Branch clone_a = take(runtime.fork(start, kClone), "clone a");
+  Branch clone_b = take(runtime.fork(start, kClone), "clone b");
+  const SampleResult ca = take(runtime.sample_and_advance(clone_a, config), "ca");
+  const SampleResult cb = take(runtime.sample_and_advance(clone_b, config), "cb");
+  require(ca.tokens == cb.tokens, "Clone children differ");
+  require_same(ca.logits, cb.logits, "Clone children");
+  require(same_view(view_of(runtime, clone_a, "ca"), view_of(runtime, clone_b, "cb")),
+          "Clone children views differ");
+
+  // KEEP in the middle, then a Clone fork of the kept snapshot, continues
+  // exactly like the uninterrupted generation.
+  SamplingConfig half = config;
+  half.max_tokens = 5;
+  Branch part = take(runtime.fork(start, kClone), "part");
+  const SampleResult first = take(runtime.sample_and_advance(part, half), "first");
+  const Snapshot kept = keep(runtime, part);
+  Branch resumed = take(runtime.fork(kept, kClone), "resumed");
+  half.max_tokens = 7;
+  const SampleResult second = take(runtime.sample_and_advance(resumed, half), "second");
+  require(concat({first.tokens, second.tokens}) == ca.tokens,
+          "KEEP and Clone fork changed the continuation");
+  require_same(second.logits, ca.logits, "resumed generation");
+  require(same_view(view_of(runtime, resumed, "resumed"),
+                    view_of(runtime, clone_a, "ca")),
+          "resumed generation view");
+}
+
+void test_generation_atomicity() {
+  const Tokens prefix = make_tokens(231, 12);
+  constexpr std::uint32_t kTokens = 8;
+  constexpr std::uint32_t kMaxStates = 4;
+  const SamplingConfig generation = sampling(1.0, 0, 1.0, kTokens);
+  auto hooks = std::make_shared<TestHooks>();
+  auto adapter_hooks = std::make_shared<LlamaCppTestHooks>();
+  Runtime runtime = take(branchforge::detail::create_llama_cpp_runtime_with_hooks(
+                             config(kMaxStates), hooks, adapter_hooks),
+                         "runtime with hooks");
+  const Snapshot start = prefix_snapshot(runtime, prefix);
+  // The root is released: start and the branches below own every slot.
+
+  Branch reference = take(runtime.fork(start, kClone), "reference");
+  const SampleResult expected =
+      take(runtime.sample_and_advance(reference, generation), "reference");
+  const StateView expected_view = view_of(runtime, reference, "reference");
+  take(runtime.discard_or_keep(reference, BranchDecision::Discard), "discard");
+
+  Branch branch = take(runtime.fork(start, kClone), "branch");
+  const StateView before = view_of(runtime, branch, "branch");
+  const Logits at_start = boundary(runtime, branch, "branch");
+  const MemoryStats stats_before = runtime.memory_stats();
+  const auto unchanged = [&](const std::string& context) {
+    require(same_view(view_of(runtime, branch, context), before),
+            context + ": branch view or stream changed");
+    require_same(boundary(runtime, branch, context), at_start,
+                 context + ": boundary logits changed");
+    require(same_stats(runtime.memory_stats(), stats_before),
+            context + ": memory_stats changed");
+    require(take(runtime.inspect(start), context + ": inspect start")
+                    .attention_tokens == prefix,
+            context + ": snapshot changed");
+  };
+  for (std::uint32_t k = 1; k <= kTokens; ++k) {
+    const std::string context = "injected failure after " + std::to_string(k);
+    hooks->fail_next_advance_after_tokens(k);
+    require_error(runtime.sample_and_advance(branch, generation),
+                  ErrorCode::ResourceExhausted, context);
+    unchanged(context);
+  }
+  for (std::uint32_t k = 1; k <= kTokens; ++k) {
+    const std::string context = "chooser Fail at call " + std::to_string(k);
+    adapter_hooks->fail_generation_at_choice.store(k);
+    require_error(runtime.sample_and_advance(branch, generation),
+                  ErrorCode::InternalFailure, context);
+    require(adapter_hooks->fail_generation_at_choice.load() == 0,
+            context + ": the failure was not reached");
+    unchanged(context);
+  }
+
+  // Every scratch sequence was released: with all slots taken and every
+  // state owning a sequence of its own, advances and generations still find
+  // the one reserved scratch sequence.
+  Branch second = take(runtime.fork(start), "second");
+  Branch third = take(runtime.fork(start), "third");
+  require_error(runtime.fork(start), ErrorCode::ResourceExhausted,
+                "slot count after failures");
+  advance(runtime, second, Tokens{5}, "second");
+  advance(runtime, third, Tokens{6}, "third");
+  const SampleResult retried =
+      take(runtime.sample_and_advance(branch, generation), "retry");
+  if (!g_unified) {
+    require(retried.tokens == expected.tokens, "retry sampled other tokens");
+    require_same(retried.logits, expected.logits, "retry");
+    require(same_view(view_of(runtime, branch, "retry"), expected_view),
+            "retry view");
+  } else {
+    require(retried.tokens.size() == kTokens, "retry after failures");
+  }
+  take(runtime.sample_and_advance(second, generation), "second generation");
+  take(runtime.sample_and_advance(third, generation), "third generation");
+  advance(runtime, branch, Tokens{7}, "advance after retry");
+}
+
+// Unified cache: 256 cells shared by all states. A generation that runs out
+// of cells midway fails with the branch unchanged and succeeds once cells
+// are free again.
+void test_generation_cache_exhaustion() {
+  if (!g_unified) {
+    return;
+  }
+  Runtime runtime = make_runtime(4, 256);
+  const Snapshot root = take(runtime.root_snapshot(), "root");
+  Branch filler = branch_with(runtime, root, {make_tokens(241, 200)});
+  Branch branch = branch_with(runtime, root, {make_tokens(242, 20)});
+  const StateView before = view_of(runtime, branch, "cache full");
+  const Logits at_start = boundary(runtime, branch, "cache full");
+  const MemoryStats stats_before = runtime.memory_stats();
+  require_error(runtime.sample_and_advance(branch, sampling(1.0, 0, 1.0, 100)),
+                ErrorCode::ResourceExhausted, "generation with the cache full");
+  require(same_view(view_of(runtime, branch, "cache full"), before),
+          "cache-full generation changed the branch");
+  require_same(boundary(runtime, branch, "cache full"), at_start,
+               "cache-full generation changed the logits");
+  require(same_stats(runtime.memory_stats(), stats_before),
+          "cache-full generation changed memory_stats");
+  // The cells of the failed generation were released: a 30-token one fits.
+  const SampleResult small =
+      take(runtime.sample_and_advance(branch, sampling(1.0, 0, 1.0, 30)),
+           "generation that fits");
+  require_history(runtime, branch,
+                  concat({make_tokens(242, 20), small.tokens}), "after fit");
+  take(runtime.discard_or_keep(filler, BranchDecision::Discard), "discard filler");
+  const SampleResult big =
+      take(runtime.sample_and_advance(branch, sampling(1.0, 0, 1.0, 100)),
+           "generation after cells were freed");
+  require(big.tokens.size() == 100 && big.position == 150,
+          "generation after cells were freed");
+}
+
+void test_generation_siblings_and_decisions() {
+  const Tokens prefix = make_tokens(251, 12);
+  const Tokens x = make_tokens(252, 3);
+  const SamplingConfig config = sampling(0.8, 20, 0.9, 10);
+  Runtime runtime = make_runtime(6);
+  const auto baseline = runtime.memory_stats().engine_state_bytes;
+  {
+    const Snapshot start = prefix_snapshot(runtime, prefix);
+    const StateView start_view = take(runtime.inspect(start), "start");
+    Branch generating = take(runtime.fork(start), "generating");
+    Branch sibling = take(runtime.fork(start), "sibling");
+    const StateView sibling_view = view_of(runtime, sibling, "sibling");
+    const Logits sibling_logits = boundary(runtime, sibling, "sibling");
+    const SampleResult generated =
+        take(runtime.sample_and_advance(generating, config), "generate");
+    require(same_view(view_of(runtime, sibling, "sibling"), sibling_view),
+            "generation changed a sibling");
+    require_same(boundary(runtime, sibling, "sibling"), sibling_logits,
+                 "generation changed a sibling's logits");
+    require(same_view(take(runtime.inspect(start), "start"), start_view),
+            "generation changed its snapshot");
+    const Logits sibling_next = advance(runtime, sibling, x, "sibling advance");
+    if (!g_unified) {
+      require_same(sibling_next, replay({prefix, x})[1], "sibling after generation");
+    }
+
+    // KEEP after a generation keeps its boundary, stream and logits.
+    const StateView generated_view = view_of(runtime, generating, "generated");
+    const Snapshot kept = keep(runtime, generating);
+    require(same_view(take(runtime.inspect(kept), "kept"), generated_view),
+            "KEEP after generation changed the view");
+    Branch child = take(runtime.fork(kept, kClone), "child of kept");
+    require(same_view(view_of(runtime, child, "child"), generated_view),
+            "Clone fork of the kept generation");
+    require_same(boundary(runtime, child, "child"), generated.logits,
+                 "kept generation logits");
+    const Logits child_next = advance(runtime, child, x, "child advance");
+    if (!g_unified) {
+      Schedule schedule = one_token_schedule(prefix, generated.tokens);
+      schedule.push_back(x);
+      require_same(child_next, replay_last(schedule), "advance after kept generation");
+    }
+
+    // DISCARD after a generation releases its engine state.
+    const auto before_fork = runtime.memory_stats().engine_state_bytes;
+    Branch discarded = take(runtime.fork(start), "discarded");
+    take(runtime.sample_and_advance(discarded, config), "generate to discard");
+    require(runtime.memory_stats().engine_state_bytes > before_fork,
+            "a generation must hold engine state");
+    take(runtime.discard_or_keep(discarded, BranchDecision::Discard), "discard");
+    require(runtime.memory_stats().engine_state_bytes == before_fork,
+            "DISCARD after generation must release its engine state");
+  }
+  require(runtime.memory_stats().engine_state_bytes == baseline,
+          "engine state not released after generations");
+}
+
+// Every state slot is in use and every state owns its own sequence; four
+// threads interleave generations and advances on their own branches. In the
+// per-sequence cache each branch then equals the same calls replayed through
+// the public one-token loop in a fresh runtime.
+void test_concurrent_generations() {
+  constexpr std::size_t kThreads = 4;
+  constexpr std::size_t kSteps = 8;
+  const SamplingConfig config = sampling(1.0, 0, 1.0, 3);
+  const auto seed_of = [](std::size_t index) {
+    return ForkOptions{StreamMode::Seed, 500 + index};
+  };
+  // The root (which holds no sequence) and the four branches fill every slot.
+  Runtime runtime = make_runtime(kThreads + 1);
+  const Snapshot root = take(runtime.root_snapshot(), "root");
+  std::vector<Branch> branches;
+  for (std::size_t index = 0; index < kThreads; ++index) {
+    branches.push_back(take(runtime.fork(root, seed_of(index)), "fork"));
+  }
+  require_error(runtime.fork(root), ErrorCode::ResourceExhausted,
+                "all slots in use");
+  std::vector<Tokens> histories(kThreads);
+  std::vector<Logits> last(kThreads);
+  std::vector<std::string> failures(kThreads);
+  std::vector<std::thread> threads;
+  for (std::size_t index = 0; index < kThreads; ++index) {
+    threads.emplace_back([&, index] {
+      const Tokens fed = make_tokens(600 + index, kSteps + 1);
+      auto first = runtime.advance(branches[index], Tokens{fed[0]});
+      if (!first) {
+        failures[index] = first.error().message;
+        return;
+      }
+      histories[index].push_back(fed[0]);
+      for (std::size_t step = 1; step <= kSteps; ++step) {
+        auto generated = runtime.sample_and_advance(branches[index], config);
+        if (!generated) {
+          failures[index] = generated.error().message;
+          return;
+        }
+        histories[index].insert(histories[index].end(),
+                                generated.value().tokens.begin(),
+                                generated.value().tokens.end());
+        auto advanced = runtime.advance(branches[index], Tokens{fed[step]});
+        if (!advanced) {
+          failures[index] = advanced.error().message;
+          return;
+        }
+        histories[index].push_back(fed[step]);
+        last[index] = std::move(advanced.value().logits);
+      }
+    });
+  }
+  for (auto& thread : threads) {
+    thread.join();
+  }
+  for (std::size_t index = 0; index < kThreads; ++index) {
+    require(failures[index].empty(),
+            "concurrent generation failed: " + failures[index]);
+    require_history(runtime, branches[index], histories[index],
+                    "concurrent generation");
+  }
+  if (g_unified) {
+    return;
+  }
+  Runtime fresh = make_runtime(2);
+  for (std::size_t index = 0; index < kThreads; ++index) {
+    const Snapshot fresh_root = take(fresh.root_snapshot(), "fresh root");
+    Branch branch = take(fresh.fork(fresh_root, seed_of(index)), "fresh fork");
+    SamplingStream stream = view_of(fresh, branch, "fresh").sampling;
+    const Tokens fed = make_tokens(600 + index, kSteps + 1);
+    advance(fresh, branch, Tokens{fed[0]}, "fresh first");
+    Logits logits;
+    for (std::size_t step = 1; step <= kSteps; ++step) {
+      stream = public_loop(fresh, branch, stream, config).stream;
+      logits = advance(fresh, branch, Tokens{fed[step]}, "fresh advance");
+    }
+    require_history(fresh, branch, histories[index], "concurrent oracle history");
+    require_same(last[index], logits, "concurrent generation");
+    require(same_stream(view_of(runtime, branches[index], "concurrent").sampling,
+                        stream),
+            "concurrent generation stream");
+  }
+}
+
 }  // namespace
 
 // Every state slot is in use and every state owns its own engine sequence
@@ -1051,6 +1670,13 @@ int main(int argc, char** argv) {
       test_async_failure_releases_everything();
       test_async_runtime_destroyed_with_operations();
       test_async_from_several_threads();
+      test_generation_matches_one_token_loop();
+      test_generation_stop_tokens_and_zero();
+      test_generation_streams();
+      test_generation_atomicity();
+      test_generation_cache_exhaustion();
+      test_generation_siblings_and_decisions();
+      test_concurrent_generations();
     } catch (const std::exception& exception) {
       std::cerr << "branchforge_llama_cpp_tests (" << mode
                 << "): " << exception.what() << '\n';

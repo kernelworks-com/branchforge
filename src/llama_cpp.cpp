@@ -10,6 +10,8 @@
 #include <limits>
 #include <mutex>
 #include <new>
+#include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -129,8 +131,9 @@ class LlamaState final : public detail::BackendState {
 
 class LlamaBackend final : public detail::Backend {
  public:
-  explicit LlamaBackend(std::shared_ptr<Engine> engine)
-      : engine_(std::move(engine)) {}
+  LlamaBackend(std::shared_ptr<Engine> engine,
+               std::shared_ptr<detail::LlamaCppTestHooks> test_hooks)
+      : engine_(std::move(engine)), test_hooks_(std::move(test_hooks)) {}
 
   Result<std::shared_ptr<detail::BackendState>> make_root() override {
     auto state = std::make_shared<LlamaState>(engine_);
@@ -163,6 +166,18 @@ class LlamaBackend final : public detail::Backend {
                                 std::span<const TokenId> tokens,
                                 const detail::AdvanceCheckpoint& checkpoint) override;
 
+  // Logits are stored with every state that has decoded a token; only a
+  // state at position zero has none.
+  bool has_logits(const detail::BackendState& state_ref) const override {
+    return static_cast<const LlamaState&>(state_ref).logits != nullptr;
+  }
+
+  Result<AdvanceResult> sample_and_advance(
+      detail::BackendState& state_ref,
+      std::size_t max_tokens,
+      const detail::TokenChooser& chooser,
+      const detail::AdvanceCheckpoint& checkpoint) override;
+
   StateView view(const detail::BackendState& state_ref) const override {
     const auto& state = static_cast<const LlamaState&>(state_ref);
     StateView view;
@@ -191,8 +206,86 @@ class LlamaBackend final : public detail::Backend {
                       "all llama.cpp state slots (max_states) are in use");
   }
 
+  // Decodes `tokens` on sequence `id` at positions `first_position` onwards
+  // with one llama_process call, requesting logits for the last token only
+  // when `output_last` is set; its batch index is stored in `last_index`.
+  // Caller holds the engine mutex.
+  std::optional<Error> decode_locked(llama_seq_id id,
+                                     std::span<const TokenId> tokens,
+                                     std::uint64_t first_position,
+                                     bool output_last,
+                                     std::int32_t& last_index);
+
+  // Makes scratch sequence `id` the state's published sequence, together
+  // with its new token history and logits. Cannot fail. The replaced
+  // sequence is released, under the same lock, unless another state still
+  // shares it. Caller holds the engine mutex.
+  void publish_locked(LlamaState& state,
+                      llama_seq_id id,
+                      std::shared_ptr<std::vector<TokenId>> new_tokens,
+                      std::shared_ptr<std::vector<float>> new_logits) noexcept {
+    engine_->sequence_refs[static_cast<std::size_t>(id)] = 1;
+    const llama_seq_id replaced = state.sequence;
+    state.sequence = id;
+    if (replaced >= 0) {
+      engine_->unref_sequence_locked(replaced);
+    }
+    state.tokens = std::move(new_tokens);
+    state.logits = std::move(new_logits);
+  }
+
+  // Test-only replacement of the n-th chooser call of a generation by Fail.
+  [[nodiscard]] bool inject_choice_failure(std::size_t call) const noexcept {
+    if (!test_hooks_) {
+      return false;
+    }
+    std::size_t armed = call;
+    return test_hooks_->fail_generation_at_choice.compare_exchange_strong(
+        armed, 0);
+  }
+
   std::shared_ptr<Engine> engine_;
+  std::shared_ptr<detail::LlamaCppTestHooks> test_hooks_;
 };
+
+std::optional<Error> LlamaBackend::decode_locked(
+    llama_seq_id id,
+    std::span<const TokenId> tokens,
+    std::uint64_t first_position,
+    bool output_last,
+    std::int32_t& last_index) {
+  llama_batch_ext_clear(engine_->batch);
+  for (std::size_t k = 0; k < tokens.size(); ++k) {
+    const std::int32_t index = llama_batch_ext_add_token(
+        engine_->batch, id, static_cast<llama_token>(tokens[k]));
+    if (index < 0) {
+      return make_error(ErrorCode::InternalFailure,
+                        "llama_batch_ext_add_token failed");
+    }
+    const auto position = static_cast<llama_pos>(first_position + k);
+    const bool output = output_last && k + 1 == tokens.size();
+    if (!llama_batch_ext_set_pos(engine_->batch, index, &position) ||
+        !llama_batch_ext_set_output_logits(engine_->batch, index, output)) {
+      return make_error(ErrorCode::InternalFailure,
+                        "unable to set llama.cpp batch entry");
+    }
+    if (output) {
+      last_index = index;
+    }
+  }
+  const std::int32_t status =
+      llama_process(engine_->context, LLAMA_PROCESS_TYPE_DECODE, engine_->batch);
+  if (status == 1) {
+    return make_error(ErrorCode::ResourceExhausted,
+                      "llama.cpp found no free cache cells for the advance");
+  }
+  if (status != 0) {
+    return make_error(ErrorCode::InternalFailure,
+                      "llama_process failed with status " +
+                          std::to_string(status));
+  }
+  return std::nullopt;
+}
 
 // The new boundary is computed in a scratch sequence: a copy of the branch's
 // sequence that receives the tokens. Only when every llama_process call has
@@ -248,37 +341,10 @@ Result<AdvanceResult> LlamaBackend::advance(
       const std::size_t chunk = std::min<std::size_t>(
           engine_->batch_tokens, tokens.size() - applied);
       const bool final_chunk = applied + chunk == tokens.size();
-      llama_batch_ext_clear(engine_->batch);
-      for (std::size_t k = 0; k < chunk; ++k) {
-        const std::size_t offset = applied + k;
-        const std::int32_t index = llama_batch_ext_add_token(
-            engine_->batch, id, static_cast<llama_token>(tokens[offset]));
-        if (index < 0) {
-          return reject(ErrorCode::InternalFailure,
-                       "llama_batch_ext_add_token failed");
-        }
-        const auto position = static_cast<llama_pos>(start + offset);
-        const bool output = final_chunk && k + 1 == chunk;
-        if (!llama_batch_ext_set_pos(engine_->batch, index, &position) ||
-            !llama_batch_ext_set_output_logits(engine_->batch, index, output)) {
-          return reject(ErrorCode::InternalFailure,
-                       "unable to set llama.cpp batch entry");
-        }
-        if (output) {
-          last_index = index;
-        }
-      }
-      const std::int32_t status =
-          llama_process(engine_->context, LLAMA_PROCESS_TYPE_DECODE,
-                        engine_->batch);
-      if (status == 1) {
-        return reject(ErrorCode::ResourceExhausted,
-                     "llama.cpp found no free cache cells for the advance");
-      }
-      if (status != 0) {
-        return reject(ErrorCode::InternalFailure,
-                     "llama_process failed with status " +
-                         std::to_string(status));
+      if (auto error = decode_locked(id, tokens.subspan(applied, chunk),
+                                     start + applied, final_chunk,
+                                     last_index)) {
+        return reject(error->code, std::move(error->message));
       }
       applied += chunk;
       const detail::AdvanceCheck check =
@@ -307,21 +373,130 @@ Result<AdvanceResult> LlamaBackend::advance(
     return reject(ErrorCode::InternalFailure, "llama.cpp advance failed");
   }
 
-  // Publication cannot fail. The replaced sequence is released here, under
-  // the same lock, unless another state still shares it.
-  engine_->sequence_refs[static_cast<std::size_t>(id)] = 1;
-  const llama_seq_id replaced = state.sequence;
-  state.sequence = id;
-  if (replaced >= 0) {
-    engine_->unref_sequence_locked(replaced);
-  }
-  state.tokens = std::move(new_tokens);
-  state.logits = std::move(new_logits);
+  publish_locked(state, id, std::move(new_tokens), std::move(new_logits));
   return result;
 }
 
-Result<Runtime> create_runtime(LlamaCppConfig config,
-                               std::shared_ptr<TestHooks> hooks) {
+// A generation is staged like an advance: one copy of the state's sequence
+// into a scratch sequence per call, then one single-token llama_process call
+// per fed token on the scratch sequence, with the chooser reading the logits
+// of the previous call (the state's stored logits for the first choice).
+// Decoding one token per call makes a generation of k tokens equal, bit for
+// bit in the per-sequence cache, to k one-token advances; it is not promised
+// equal to one k-token advance, whose batch sums in another order. Any
+// failure removes the scratch sequence whole, so the state, its history,
+// logits and slot accounting stay as they were. The chooser runs with the
+// engine mutex held.
+Result<AdvanceResult> LlamaBackend::sample_and_advance(
+    detail::BackendState& state_ref,
+    std::size_t max_tokens,
+    const detail::TokenChooser& chooser,
+    const detail::AdvanceCheckpoint& checkpoint) {
+  auto& state = static_cast<LlamaState&>(state_ref);
+  const std::uint64_t start = state.position();
+  if (max_tokens == 0) {
+    return AdvanceResult{
+        start, state.logits ? *state.logits : std::vector<float>{}};
+  }
+  if (!state.logits || state.sequence < 0) {
+    // The runtime rejects this case through has_logits before calling.
+    return make_error(ErrorCode::InternalFailure,
+                      "generation started from a state without logits");
+  }
+
+  // Allocate what publication needs before touching the engine. The history
+  // copy grows as tokens are fed rather than being sized for max_tokens, so a
+  // generation that stops early allocates only for what it fed; a failed
+  // allocation there is handled like any other failure.
+  auto new_tokens = std::make_shared<std::vector<TokenId>>(*state.tokens);
+  auto new_logits =
+      std::make_shared<std::vector<float>>(engine_->vocabulary_size);
+  AdvanceResult result{start, {}};
+  result.logits.resize(engine_->vocabulary_size);
+
+  std::lock_guard lock(engine_->mutex);
+  if (engine_->free_sequences.empty()) {
+    return make_error(ErrorCode::InternalFailure,
+                      "no free llama.cpp sequence for the advance");
+  }
+  const llama_seq_id id = engine_->free_sequences.back();
+  engine_->free_sequences.pop_back();
+  const auto reject = [&](ErrorCode code, std::string message) {
+    engine_->release_sequence_locked(id);
+    return make_error(code, std::move(message));
+  };
+
+  std::size_t fed = 0;
+  try {
+    llama_memory_seq_cp(engine_->memory, state.sequence, id, -1, -1);
+    // Logits at the staged boundary: the state's own before the first feed,
+    // then the engine's, valid until the next llama_process call.
+    const float* logits = state.logits->data();
+    for (std::size_t call = 1; fed < max_tokens; ++call) {
+      const detail::TokenChoice choice =
+          inject_choice_failure(call)
+              ? detail::TokenChoice{detail::TokenChoice::Kind::Fail, 0}
+              : chooser(std::span<const float>(logits,
+                                               engine_->vocabulary_size));
+      if (choice.kind == detail::TokenChoice::Kind::Fail) {
+        return reject(ErrorCode::InternalFailure,
+                     "generation aborted after " + std::to_string(fed) +
+                         " tokens");
+      }
+      if (choice.kind == detail::TokenChoice::Kind::Stop) {
+        break;
+      }
+      const TokenId token = choice.token;
+      std::int32_t last_index = -1;
+      if (auto error = decode_locked(id, std::span<const TokenId>(&token, 1),
+                                     start + fed, true, last_index)) {
+        return reject(error->code, std::move(error->message));
+      }
+      new_tokens->push_back(token);
+      ++fed;
+      const detail::AdvanceCheck check =
+          checkpoint ? checkpoint(fed) : detail::AdvanceCheck::Continue;
+      if (check == detail::AdvanceCheck::InjectedFailure) {
+        return reject(ErrorCode::ResourceExhausted,
+                     "injected failure after " + std::to_string(fed) +
+                         " tokens");
+      }
+      if (check == detail::AdvanceCheck::Cancelled) {
+        return reject(ErrorCode::Cancelled,
+                     "generation cancelled after " + std::to_string(fed) +
+                         " tokens");
+      }
+      logits = llama_get_logits_ith(engine_->context, last_index);
+      if (logits == nullptr) {
+        return reject(ErrorCode::InternalFailure,
+                     "llama.cpp returned no logits");
+      }
+    }
+    std::copy_n(logits, engine_->vocabulary_size, result.logits.begin());
+    if (fed > 0) {
+      std::copy_n(logits, engine_->vocabulary_size, new_logits->begin());
+    }
+  } catch (const std::bad_alloc&) {
+    return reject(ErrorCode::ResourceExhausted,
+                 "unable to allocate during llama.cpp generation");
+  } catch (...) {
+    return reject(ErrorCode::InternalFailure, "llama.cpp generation failed");
+  }
+
+  if (fed == 0) {
+    // Stopped at the first choice: the boundary does not move.
+    engine_->release_sequence_locked(id);
+    return result;
+  }
+  result.position = start + fed;
+  publish_locked(state, id, std::move(new_tokens), std::move(new_logits));
+  return result;
+}
+
+Result<Runtime> create_runtime(
+    LlamaCppConfig config,
+    std::shared_ptr<TestHooks> hooks,
+    std::shared_ptr<detail::LlamaCppTestHooks> adapter_hooks) {
   if (config.model_path.empty()) {
     return make_error(ErrorCode::InvalidArgument, "model_path must not be empty");
   }
@@ -413,7 +588,8 @@ Result<Runtime> create_runtime(LlamaCppConfig config,
     runtime_config.test_hooks = std::move(hooks);
     return detail::RuntimeFactory::create(
         std::move(runtime_config),
-        std::make_shared<LlamaBackend>(std::move(engine)));
+        std::make_shared<LlamaBackend>(std::move(engine),
+                                       std::move(adapter_hooks)));
   } catch (const std::bad_alloc&) {
     return make_error(ErrorCode::ResourceExhausted,
                       "unable to allocate the llama.cpp runtime");
@@ -423,13 +599,15 @@ Result<Runtime> create_runtime(LlamaCppConfig config,
 }  // namespace
 
 Result<Runtime> create_llama_cpp_runtime(LlamaCppConfig config) {
-  return create_runtime(std::move(config), nullptr);
+  return create_runtime(std::move(config), nullptr, nullptr);
 }
 
 Result<Runtime> detail::create_llama_cpp_runtime_with_hooks(
     LlamaCppConfig config,
-    std::shared_ptr<TestHooks> hooks) {
-  return create_runtime(std::move(config), std::move(hooks));
+    std::shared_ptr<TestHooks> hooks,
+    std::shared_ptr<LlamaCppTestHooks> adapter_hooks) {
+  return create_runtime(std::move(config), std::move(hooks),
+                        std::move(adapter_hooks));
 }
 
 }  // namespace branchforge
