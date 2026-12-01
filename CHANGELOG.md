@@ -32,9 +32,12 @@ package accepts only requests for the same major and minor version.
   how a generation is split into calls. The call is all or nothing: any
   failure leaves the branch, its stream and the live storage figures
   unchanged. Token selection is a platform-independent integer
-  approximation of softmax sampling. Implemented for the reference model; a
-  llama.cpp runtime rejects it for now (`InvalidArgument`, or
-  `InternalFailure` for `max_tokens` 0).
+  approximation of softmax sampling. Implemented for the reference model and
+  the llama.cpp backend. On llama.cpp a generation copies the branch's
+  sequence once and decodes one token per `llama_process` call, so with
+  per-sequence caches it equals the loop of one-token advances bit for bit
+  (not one multi-token advance); a branch at the root has no logits, so
+  `max_tokens` >= 1 there is `InvalidArgument`.
 - Sampling streams: `SamplingStream` (seed, stream id, draws), reported as
   `StateView::sampling` (appended after `window_state`). A root snapshot
   has the stream (0, 0, 0), KEEP preserves a branch's stream, and
