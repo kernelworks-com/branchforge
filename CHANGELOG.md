@@ -22,6 +22,31 @@ package accepts only requests for the same major and minor version.
   `max_live_state_bytes`, `shared_bytes` and the copied-byte counters. With
   W = 0 every output and statistic is unchanged. A model backend runtime
   rejects a non-zero `window_tokens` with `InvalidArgument`.
+- A synchronous sampler: `Runtime::sample_and_advance(branch, config)` with
+  `SamplingConfig` (temperature, 0 for greedy; top-k; top-p; `max_tokens`;
+  stop tokens) returning `SampleResult` (position, fed tokens, optional stop
+  token, logits at the new boundary). Each sampled token, including a stop
+  token and a greedy choice, uses one draw of the branch's sampling stream;
+  a stop token is reported and not fed. The result equals a loop of
+  one-token `advance` calls with the same choices, so it does not depend on
+  how a generation is split into calls. The call is all or nothing: any
+  failure leaves the branch, its stream and the live storage figures
+  unchanged. Token selection is a platform-independent integer
+  approximation of softmax sampling. Implemented for the reference model; a
+  llama.cpp runtime rejects it for now (`InvalidArgument`, or
+  `InternalFailure` for `max_tokens` 0).
+- Sampling streams: `SamplingStream` (seed, stream id, draws), reported as
+  `StateView::sampling` (appended after `window_state`). A root snapshot
+  has the stream (0, 0, 0), KEEP preserves a branch's stream, and
+  `advance` never draws. `Runtime::fork(snapshot, ForkOptions)` selects how
+  the branch's stream is derived: `StreamMode::Split` (the default, also
+  used by `fork(snapshot)`) gives the k-th Split fork of a snapshot its own
+  child stream, where k counts earlier successful Split forks of that
+  snapshot (all root snapshots of a runtime count together; concurrent
+  forks take their indices in an unspecified order); `Clone` copies the
+  snapshot's stream; `Seed` starts at (`ForkOptions::seed`, 0, 0). A
+  nonzero seed with another mode is `InvalidArgument`. Forking never
+  changes the snapshot or its `inspect` result.
 
 ## [0.3.0] - 2026-11-30
 

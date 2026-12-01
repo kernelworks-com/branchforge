@@ -48,6 +48,7 @@ using branchforge::TokenId;
 using branchforge_test::require;
 using branchforge_test::require_error;
 using branchforge_test::same_bits;
+using branchforge_test::same_model_view;
 using branchforge_test::same_view;
 using branchforge_test::take;
 
@@ -67,11 +68,13 @@ Config make_config(std::shared_ptr<TestHooks> hooks = {},
   return config;
 }
 
+// Compares the model state; the expected views come from other branches,
+// whose sampling streams differ.
 void require_view(const Runtime& runtime,
                   const Branch& branch,
                   const StateView& expected,
                   const std::string& context) {
-  require(same_view(take(runtime.inspect(branch), context + ": inspect"),
+  require(same_model_view(take(runtime.inspect(branch), context + ": inspect"),
                     expected),
           context + ": branch state differs from the expected state");
 }
@@ -755,8 +758,8 @@ void test_keep_discard_race() {
     if (keep_branch) {
       const auto& kept = finalized->value();
       require(kept.has_value(), context + ": KEEP returned no snapshot");
-      require(same_view(take(runtime.inspect(*kept), context),
-                        advanced ? after : before),
+      require(same_model_view(take(runtime.inspect(*kept), context),
+                              advanced ? after : before),
               context + ": kept snapshot holds a mixed state");
     } else {
       require(!finalized->value().has_value(), context + ": DISCARD snapshot");
@@ -889,7 +892,7 @@ void test_multithread_stress() {
     }
   }
   for (const Retained& retained : pool) {
-    require(same_view(take(runtime->inspect(retained.snapshot), "pool"),
+    require(same_model_view(take(runtime->inspect(retained.snapshot), "pool"),
                       straight(retained.history).view),
             "stress snapshot differs from its history");
   }

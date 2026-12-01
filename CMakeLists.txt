@@ -50,6 +50,15 @@ if(BUILD_TESTING)
   target_link_libraries(branchforge_sampler_kernel_tests PRIVATE branchforge)
   target_include_directories(branchforge_sampler_kernel_tests PRIVATE src)
   add_test(NAME branchforge_sampler_kernel_tests COMMAND branchforge_sampler_kernel_tests)
+
+  # allocation_tracker.cpp replaces the global allocation functions for this
+  # executable only.
+  add_executable(branchforge_sampler_tests tests/sampler_tests.cpp
+    tests/allocation_tracker.cpp)
+  target_link_libraries(branchforge_sampler_tests PRIVATE branchforge Threads::Threads)
+  # The tests use the internal kernel as an oracle and a test backend.
+  target_include_directories(branchforge_sampler_tests PRIVATE src)
+  add_test(NAME branchforge_sampler_tests COMMAND branchforge_sampler_tests)
 endif()
 
 install(TARGETS branchforge

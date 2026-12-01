@@ -48,10 +48,12 @@ namespace {
 using branchforge::Branch;
 using branchforge::BranchDecision;
 using branchforge::ErrorCode;
+using branchforge::ForkOptions;
 using branchforge::LlamaCppConfig;
 using branchforge::Operation;
 using branchforge::Runtime;
 using branchforge::Snapshot;
+using branchforge::StreamMode;
 using branchforge::TestHooks;
 using branchforge::TokenId;
 using branchforge_test::require;
@@ -316,6 +318,49 @@ void test_keep_then_fork() {
                "first fork of kept snapshot");
   require_same(advance(runtime, second, y, "y"), replay({prefix, k, y})[2],
                "second fork of kept snapshot");
+}
+
+// Sampling streams are kept by the runtime, not the adapter: fork modes,
+// KEEP and inspect work on a llama.cpp runtime as on the reference model.
+void test_sampling_streams() {
+  Runtime runtime = make_runtime(6);
+  const Snapshot root = take(runtime.root_snapshot(), "root");
+  const auto root_view = take(runtime.inspect(root), "inspect root");
+  require(root_view.sampling.seed == 0 && root_view.sampling.stream_id == 0 &&
+              root_view.sampling.draws == 0,
+          "root stream is not (0, 0, 0)");
+  Branch first = take(runtime.fork(root), "split 1");
+  Branch second = take(runtime.fork(root), "split 2");
+  const auto first_stream = take(runtime.inspect(first), "first").sampling;
+  const auto second_stream = take(runtime.inspect(second), "second").sampling;
+  require(first_stream.stream_id != second_stream.stream_id &&
+              first_stream.stream_id != 0 && first_stream.draws == 0,
+          "Split children of one snapshot share a stream");
+  Branch cloned = take(
+      runtime.fork(root, ForkOptions{StreamMode::Clone, 0}), "clone");
+  Branch seeded = take(runtime.fork(root, ForkOptions{StreamMode::Seed, 77}),
+                       "seed");
+  const auto clone_stream = take(runtime.inspect(cloned), "clone").sampling;
+  const auto seed_stream = take(runtime.inspect(seeded), "seed").sampling;
+  require(clone_stream.stream_id == 0 && seed_stream.seed == 77 &&
+              seed_stream.stream_id == 0,
+          "Clone or Seed stream is wrong");
+  require_error(runtime.fork(root, ForkOptions{StreamMode::Split, 1}),
+                ErrorCode::InvalidArgument, "Split with a seed");
+  advance(runtime, first, make_tokens(35, 3), "advance first");
+  const Snapshot kept = keep(runtime, first);
+  const auto kept_view = take(runtime.inspect(kept), "inspect kept");
+  require(kept_view.sampling.stream_id == first_stream.stream_id,
+          "KEEP lost the stream");
+  Branch child = take(runtime.fork(kept), "split of kept");
+  require(take(runtime.inspect(child), "child").sampling.stream_id !=
+              first_stream.stream_id,
+          "Split child of the kept snapshot copied its stream");
+  const auto root_after = take(runtime.inspect(root), "inspect root again");
+  require(root_after.sampling.stream_id == 0 &&
+              root_after.sampling.draws == 0 &&
+              root_after.position == root_view.position,
+          "forks changed the root view");
 }
 
 void test_slot_reuse_after_discard() {
@@ -985,6 +1030,7 @@ int main(int argc, char** argv) {
       test_siblings_advanced_in_alternation();
       test_depth_three_and_refork_of_retained_snapshot();
       test_keep_then_fork();
+      test_sampling_streams();
       test_slot_reuse_after_discard();
       test_chunked_advance();
       for (const std::uint64_t seed : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U}) {

@@ -176,6 +176,71 @@ class TestHooks {
   [[nodiscard]] std::optional<std::uint64_t> consume_generation_override();
 };
 
+// Position in a sampling stream: the random values that
+// Runtime::sample_and_advance draws for a branch. Draw i of a stream is a
+// pure function of (seed, stream_id, i), so a branch's samples depend only on
+// its stream and its logits, not on timing, threads or other branches. A root
+// snapshot has the stream (0, 0, 0). `draws` counts the random values used so
+// far; each sampled token, including a stop token and a greedy choice, uses
+// exactly one, and Runtime::advance uses none.
+struct SamplingStream {
+  std::uint64_t seed = 0;
+  std::uint64_t stream_id = 0;
+  std::uint64_t draws = 0;
+};
+
+// How Runtime::fork derives the new branch's sampling stream from the
+// snapshot's.
+//   Split  a stream of its own: the k-th Split fork of a snapshot gets a child
+//          stream derived from the snapshot's stream, its draw count and k,
+//          starting at draw 0. k counts the earlier successful Split forks of
+//          that snapshot (all root snapshots of a runtime count as one), so
+//          forking the same snapshot again gives a different stream, and
+//          repeating the same sequence of forks reproduces the same streams.
+//          Concurrent forks of one snapshot receive their indices in an
+//          unspecified order.
+//   Clone  the snapshot's stream itself, so the branch reproduces the
+//          continuation of the branch the snapshot was kept from.
+//   Seed   the stream (ForkOptions::seed, 0, 0).
+enum class StreamMode { Split, Clone, Seed };
+
+struct ForkOptions {
+  StreamMode stream = StreamMode::Split;
+  // Used only by StreamMode::Seed; must be 0 for the other modes.
+  std::uint64_t seed = 0;
+};
+
+// Token selection of Runtime::sample_and_advance. The selection is a fixed
+// integer approximation of softmax sampling that gives the same token on
+// every platform for the same logits and random value.
+struct SamplingConfig {
+  // 0 (or -0) selects greedy decoding: the maximum logit, lowest id on ties;
+  // top_k and top_p are then ignored. Must not be negative, NaN or infinite.
+  double temperature = 1.0;
+  // Keep only the k most likely tokens; 0 disables top-k.
+  std::uint32_t top_k = 0;
+  // Keep the smallest set of most likely tokens whose weight reaches this
+  // fraction of the total; in (0, 1], and 1 disables top-p.
+  double top_p = 1.0;
+  // Upper bound on the tokens sampled by one call; 0 is legal and samples
+  // nothing.
+  std::uint32_t max_tokens = 1;
+  // A sampled token in this list ends the call. It is reported in
+  // SampleResult::stop_token and is not fed to the branch.
+  std::vector<TokenId> stop_tokens;
+};
+
+struct SampleResult {
+  // Branch position after the call.
+  std::uint64_t position = 0;
+  // Tokens sampled and fed to the branch, in order.
+  std::vector<TokenId> tokens;
+  // The stop token that ended the call, if any; it was not fed.
+  std::optional<TokenId> stop_token;
+  // Logits at `position`, as advance(branch, {}) would return them.
+  std::vector<float> logits;
+};
+
 struct StateView {
   std::uint64_t position = 0;
   std::vector<TokenId> attention_tokens;
@@ -184,6 +249,10 @@ struct StateView {
   // Sliding-window entries, oldest to newest: min(position, window_tokens)
   // values. Empty when the window is disabled or a model backend is in use.
   std::vector<std::int64_t> window_state;
+  // The sampling stream of the snapshot or branch. It is part of the state at
+  // the boundary: KEEP preserves it and fork derives the branch's stream from
+  // it (see StreamMode).
+  SamplingStream sampling;
 };
 
 // Storage accounting for one runtime. Live figures count each physical page or
@@ -383,7 +452,16 @@ class Runtime {
   // copies every component; in Shared mode it shares them and the branch's
   // first mutation pays for copying the recurrent state, the window buffer
   // and any shared partially filled attention page.
+  // The branch's sampling stream is a Split child of the snapshot's; the
+  // snapshot itself, including inspect(snapshot), is unchanged.
   [[nodiscard]] Result<Branch> fork(const Snapshot& snapshot) const;
+
+  // fork with an explicit stream mode; fork(s) is fork(s, ForkOptions{}).
+  // Returns InvalidArgument for an unknown mode or for a nonzero seed with a
+  // mode other than Seed. A failed fork does not count as a Split fork of the
+  // snapshot.
+  [[nodiscard]] Result<Branch> fork(const Snapshot& snapshot,
+                                    const ForkOptions& options) const;
 
   // Consumes exactly the supplied token IDs. An empty sequence is legal and
   // leaves state unchanged while returning logits for the current boundary.
@@ -404,6 +482,32 @@ class Runtime {
   [[nodiscard]] Result<Operation> advance_async(
       Branch& branch,
       std::span<const TokenId> token_ids) const;
+
+  // Samples up to config.max_tokens tokens from the branch's logits with its
+  // sampling stream and feeds each one to the branch, stopping early at a
+  // stop token, which is reported but not fed. Every sampled token, including
+  // a greedy choice and the stop token, uses one draw of the stream. The
+  // result equals a loop of advance(branch, {}), sampling one token from the
+  // returned logits, and advance(branch, {token}), and so does not depend on
+  // how a generation is split into calls. max_tokens 0 draws nothing and
+  // returns the current logits.
+  //
+  // The call is all or nothing: on any error the branch's position, state,
+  // sampling stream and the live figures of memory_stats() are unchanged,
+  // and repeating the call gives the identical result.
+  //
+  // Errors: handle, runtime, Busy and StaleHandle errors as for advance;
+  // InvalidArgument for a temperature that is negative, NaN, infinite or so
+  // small that 1.4426950408889634 / temperature is not finite, for top_p
+  // outside (0, 1], for a vocabulary above 2^23, or for max_tokens >= 1 on a
+  // backend state without logits; InvalidToken for a stop token outside the
+  // vocabulary; PositionLimit when position + max_tokens exceeds
+  // Config::max_position (checked before sampling, whether or not a stop
+  // token would end the call earlier); ResourceExhausted as for advance;
+  // InternalFailure for logits with a NaN or +inf value or no finite value.
+  [[nodiscard]] Result<SampleResult> sample_and_advance(
+      Branch& branch,
+      const SamplingConfig& config) const;
 
   // KEEP creates an immutable snapshot at the completed branch boundary and
   // consumes the branch. DISCARD invalidates the branch and returns no
