@@ -9,6 +9,7 @@
 
 #include "branchforge/branchforge.hpp"
 #include "branchforge/version.hpp"
+#include "test_support.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -44,6 +45,7 @@ using branchforge::Snapshot;
 using branchforge::StateView;
 using branchforge::StorageMode;
 using branchforge::TokenId;
+using branchforge_test::same_view;
 using Clock = std::chrono::steady_clock;
 
 constexpr std::uint32_t kVocabulary = 32;
@@ -125,11 +127,6 @@ double elapsed_ns(Clock::time_point start, Clock::time_point end) {
 std::uint64_t live_bytes(const Runtime& runtime) {
   const MemoryStats stats = runtime.memory_stats();
   return stats.live_attention_bytes + stats.live_recurrent_bytes;
-}
-
-bool same_view(const StateView& a, const StateView& b) {
-  return a.position == b.position && a.attention_tokens == b.attention_tokens &&
-         a.recurrent_state == b.recurrent_state && a.rng_state == b.rng_state;
 }
 
 Sample run_once(const Case& c, StorageMode mode, Observed& observed) {

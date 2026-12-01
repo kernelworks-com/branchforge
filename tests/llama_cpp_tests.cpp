@@ -20,6 +20,7 @@
 #include "branchforge/branchforge.hpp"
 #include "branchforge/llama_cpp.hpp"
 #include "llama_cpp_testing.hpp"
+#include "test_support.hpp"
 
 #include <llama.h>
 
@@ -53,6 +54,9 @@ using branchforge::Runtime;
 using branchforge::Snapshot;
 using branchforge::TestHooks;
 using branchforge::TokenId;
+using branchforge_test::require;
+using branchforge_test::require_error;
+using branchforge_test::take;
 
 using Tokens = std::vector<TokenId>;
 using Logits = std::vector<float>;
@@ -64,32 +68,6 @@ constexpr std::uint32_t kContextTokens = 1024;
 std::string g_model_path;
 bool g_unified = true;
 std::uint32_t g_vocabulary = 0;
-
-void require(bool condition, const std::string& message) {
-  if (!condition) {
-    throw std::runtime_error(message);
-  }
-}
-
-template <typename T>
-T take(branchforge::Result<T>&& result, const std::string& context) {
-  if (!result) {
-    throw std::runtime_error(context + ": " +
-                             branchforge::to_string(result.error().code) +
-                             ": " + result.error().message);
-  }
-  return std::move(result).value();
-}
-
-template <typename T>
-void require_error(const branchforge::Result<T>& result,
-                   ErrorCode expected,
-                   const std::string& context) {
-  require(!result, context + ": operation unexpectedly succeeded");
-  require(result.error().code == expected,
-          context + ": got " + branchforge::to_string(result.error().code) +
-              " (" + result.error().message + ")");
-}
 
 bool same_bits(const Logits& a, const Logits& b) {
   return a.size() == b.size() && !a.empty() &&

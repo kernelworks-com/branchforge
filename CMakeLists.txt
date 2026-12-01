@@ -40,6 +40,10 @@ if(BUILD_TESTING)
   add_executable(branchforge_async_tests tests/async_tests.cpp)
   target_link_libraries(branchforge_async_tests PRIVATE branchforge Threads::Threads)
   add_test(NAME branchforge_async_tests COMMAND branchforge_async_tests)
+
+  add_executable(branchforge_golden_tests tests/golden_tests.cpp)
+  target_link_libraries(branchforge_golden_tests PRIVATE branchforge Threads::Threads)
+  add_test(NAME branchforge_golden_tests COMMAND branchforge_golden_tests)
 endif()
 
 install(TARGETS branchforge
@@ -97,6 +101,8 @@ option(BRANCHFORGE_BUILD_BENCHMARKS "Build the branchforge_benchmark executable"
 if(BRANCHFORGE_BUILD_BENCHMARKS)
   add_executable(branchforge_benchmark benchmarks/branch_benchmark.cpp)
   target_link_libraries(branchforge_benchmark PRIVATE branchforge)
+  # Shares the state comparison helper with the tests.
+  target_include_directories(branchforge_benchmark PRIVATE tests)
   target_compile_definitions(branchforge_benchmark PRIVATE
     BRANCHFORGE_BENCHMARK_BUILD_TYPE="$<IF:$<CONFIG:>,none,$<CONFIG>>"
   )

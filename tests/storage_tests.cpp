@@ -3,6 +3,7 @@
 // storage accounting is checked for sharing, copying, and reclamation.
 
 #include "branchforge/branchforge.hpp"
+#include "test_support.hpp"
 
 #include <algorithm>
 #include <array>
@@ -10,6 +11,7 @@
 #include <cstdint>
 #include <exception>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -35,33 +37,13 @@ using branchforge::StateView;
 using branchforge::StorageMode;
 using branchforge::TestHooks;
 using branchforge::TokenId;
+using branchforge_test::require;
+using branchforge_test::require_error;
+using branchforge_test::same_bits;
+using branchforge_test::same_view;
+using branchforge_test::take;
 
 using Tokens = std::vector<TokenId>;
-
-void require(bool condition, const std::string& message) {
-  if (!condition) {
-    throw std::runtime_error(message);
-  }
-}
-
-template <typename T>
-T take(Result<T> result, const std::string& context) {
-  if (!result) {
-    throw std::runtime_error(context + ": " +
-                             branchforge::to_string(result.error().code) +
-                             ": " + result.error().message);
-  }
-  return std::move(result).value();
-}
-
-template <typename T>
-void require_error(const Result<T>& result,
-                   ErrorCode expected,
-                   const std::string& context) {
-  require(!result, context + ": operation unexpectedly succeeded");
-  require(result.error().code == expected,
-          context + ": got " + branchforge::to_string(result.error().code));
-}
 
 Config make_config(StorageMode mode, std::size_t page_tokens) {
   Config config;
@@ -82,13 +64,6 @@ Tokens concat(const Tokens& left, const Tokens& right) {
   Tokens result = left;
   result.insert(result.end(), right.begin(), right.end());
   return result;
-}
-
-bool same_view(const StateView& left, const StateView& right) {
-  return left.position == right.position &&
-         left.attention_tokens == right.attention_tokens &&
-         left.recurrent_state == right.recurrent_state &&
-         left.rng_state == right.rng_state;
 }
 
 StateView view(const Runtime& runtime, const Branch& branch) {
@@ -217,21 +192,35 @@ class Twin {
          "eager discard");
   }
 
-  StateView check(TwinBranch& branch, const std::string& context) {
+  // Compares the state and the boundary logits of both modes and returns the
+  // state; the logits are stored in `logits_out` when it is given.
+  StateView check(TwinBranch& branch,
+                  const std::string& context,
+                  std::vector<float>* logits_out = nullptr) {
     const StateView shared = view(shared_, branch.shared);
     require(same_view(shared, view(eager_, branch.eager)),
             context + ": branch state differs between modes");
-    require(logits(shared_, branch.shared) == logits(eager_, branch.eager),
+    std::vector<float> shared_logits = logits(shared_, branch.shared);
+    require(shared_logits == logits(eager_, branch.eager),
             context + ": branch logits differ between modes");
+    if (logits_out != nullptr) {
+      *logits_out = std::move(shared_logits);
+    }
     return shared;
   }
 
-  StateView check(const TwinSnapshot& snapshot, const std::string& context) {
+  StateView check(const TwinSnapshot& snapshot,
+                  const std::string& context,
+                  std::vector<float>* logits_out = nullptr) {
     const StateView shared = view(shared_, snapshot.shared);
     require(same_view(shared, view(eager_, snapshot.eager)),
             context + ": snapshot state differs between modes");
-    require(logits(shared_, snapshot.shared) == logits(eager_, snapshot.eager),
+    std::vector<float> shared_logits = logits(shared_, snapshot.shared);
+    require(shared_logits == logits(eager_, snapshot.eager),
             context + ": snapshot logits differ between modes");
+    if (logits_out != nullptr) {
+      *logits_out = std::move(shared_logits);
+    }
     return shared;
   }
 
@@ -303,22 +292,83 @@ std::size_t pages_for(std::size_t tokens, std::size_t page_tokens) {
   return (tokens + page_tokens - 1) / page_tokens;
 }
 
+// Oracle independent of the Shared-vs-Eager comparison: the state reached by
+// applying a whole token history to a fresh root in one advance, on a
+// separate runtime with the default page size that never forks anything but
+// its root and never keeps. The logits it returns are those of that single
+// advance, so a component the commit fails to publish shows up as a
+// difference from the live state, even when both storage modes share the
+// fault.
+class Replay {
+ public:
+  explicit Replay(std::size_t recurrent_width)
+      : runtime_(config(recurrent_width)),
+        root_(take(runtime_.root_snapshot(), "replay root")) {}
+
+  void check(const StateView& state,
+             const std::vector<float>& state_logits,
+             const Tokens& history,
+             const std::string& context) {
+    const Expected& expected = replay(history);
+    require(same_view(state, expected.state),
+            context + ": state differs from a replay of its history");
+    require(same_bits(state_logits, expected.logits),
+            context + ": logits differ from a replay of its history");
+  }
+
+ private:
+  struct Expected {
+    StateView state;
+    std::vector<float> logits;
+  };
+
+  static Config config(std::size_t recurrent_width) {
+    Config config;
+    config.recurrent_width = recurrent_width;
+    return config;
+  }
+
+  const Expected& replay(const Tokens& history) {
+    auto found = cache_.find(history);
+    if (found != cache_.end()) {
+      return found->second;
+    }
+    Branch branch = take(runtime_.fork(root_), "replay fork");
+    AdvanceResult result = take(runtime_.advance(branch, history), "replay");
+    require(result.position == history.size(), "replay position");
+    Expected expected{view(runtime_, branch), std::move(result.logits)};
+    take(runtime_.discard_or_keep(branch, BranchDecision::Discard),
+         "replay discard");
+    return cache_.emplace(history, std::move(expected)).first->second;
+  }
+
+  Runtime runtime_;
+  Snapshot root_;
+  // Histories already replayed; the replay is deterministic.
+  std::map<Tokens, Expected> cache_;
+};
+
 void verify_random_state(Twin& twin,
+                         Replay& replay,
                          std::vector<ModelBranch>& branches,
                          const std::vector<ModelSnapshot>& snapshots,
                          std::size_t page_tokens,
                          std::size_t recurrent_width,
                          const std::string& context) {
+  std::vector<float> state_logits;
   for (auto& branch : branches) {
-    require_tokens(twin.check(branch.handles, context), branch.tokens,
-                   context + ": branch model");
+    const StateView state = twin.check(branch.handles, context, &state_logits);
+    require_tokens(state, branch.tokens, context + ": branch model");
+    replay.check(state, state_logits, branch.tokens, context + ": branch");
   }
   std::set<std::uint64_t> distinct_snapshots;
   std::size_t expected_pages = 0;
   std::size_t largest_pages = 0;
   for (const auto& snapshot : snapshots) {
-    require_tokens(twin.check(snapshot.handles, context), snapshot.tokens,
-                   context + ": snapshot model");
+    const StateView state =
+        twin.check(snapshot.handles, context, &state_logits);
+    require_tokens(state, snapshot.tokens, context + ": snapshot model");
+    replay.check(state, state_logits, snapshot.tokens, context + ": snapshot");
     if (distinct_snapshots.insert(snapshot.state_id).second) {
       expected_pages += pages_for(snapshot.tokens.size(), page_tokens);
     }
@@ -375,6 +425,7 @@ void run_random_lifecycle(std::uint64_t seed,
   Config config = make_config(StorageMode::Shared, page_tokens);
   config.recurrent_width = recurrent_width;
   Twin twin(config);
+  Replay replay(recurrent_width);
   Rng rng(seed);
   std::vector<ModelBranch> branches;
   std::vector<ModelSnapshot> snapshots;
@@ -501,7 +552,7 @@ void run_random_lifecycle(std::uint64_t seed,
       finalized.erase(finalized.begin());
     }
 
-    verify_random_state(twin, branches, snapshots, page_tokens,
+    verify_random_state(twin, replay, branches, snapshots, page_tokens,
                         recurrent_width, context);
     observed_sharing =
         observed_sharing || twin.shared().memory_stats().shared_bytes != 0;

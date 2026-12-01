@@ -773,6 +773,199 @@ void apply_token(std::span<std::int64_t> recurrent_state,
                          (position * kMixConstant));
 }
 
+// One reference-model advance of a branch, staged outside its published
+// state.
+//
+// apply() stages one token, logits() computes the logits at the staged
+// boundary, and commit() publishes every component at that boundary and
+// cannot fail. The caller may run checks (failure injection, cancellation,
+// choosing the next token) between apply() calls. Destroying a stage without
+// commit() leaves the branch at its prior boundary, and the staged storage is
+// reclaimed with the stage; apply() and logits() may throw.
+//
+// Every model component is staged in the same three steps:
+//   begin    before the first token: decide whether the published storage is
+//            exclusive to this branch or must be copied on write;
+//   write    stage one token;
+//   publish  in commit(), move the staged storage into the published state.
+// Writes never touch storage another snapshot or branch can observe: an
+// exclusively owned tail page is written only at slots beyond the published
+// position, and a recurrent buffer that is not copied is staged in a private
+// working copy.
+class ReferenceStage {
+ public:
+  // At most `capacity` tokens can be applied. The page table is reserved for
+  // them up front, so that commit() does not allocate.
+  ReferenceStage(RuntimeContext& context,
+                 Snapshot::State& published,
+                 std::size_t capacity)
+      : context_(context),
+        published_(published),
+        capacity_(capacity),
+        position_(published.position),
+        rng_state_(published.rng_state) {
+    begin_attention();
+    begin_recurrent();
+  }
+
+  ReferenceStage(const ReferenceStage&) = delete;
+  ReferenceStage& operator=(const ReferenceStage&) = delete;
+
+  // Stages `token` at position(). Throws BudgetExhausted or std::bad_alloc if
+  // copy-on-write or a new page cannot be allocated.
+  void apply(TokenId token) {
+    if (applied_ == capacity_) {
+      throw std::logic_error("staged more tokens than reserved");
+    }
+    if (applied_ == 0) {
+      stage_recurrent_copy();
+    }
+    write_attention(token);
+    apply_token(recurrent_.values, rng_state_, position_, token);
+    ++position_;
+    ++applied_;
+  }
+
+  [[nodiscard]] std::size_t applied() const noexcept { return applied_; }
+  [[nodiscard]] std::uint64_t position() const noexcept { return position_; }
+
+  // Logits at the staged boundary.
+  [[nodiscard]] std::vector<float> logits() const {
+    const std::span<const std::int64_t> recurrent =
+        applied_ == 0
+            ? std::span<const std::int64_t>(published_.recurrent->values)
+            : std::span<const std::int64_t>(recurrent_.values);
+    return logits_for(position_, rng_state_, recurrent, context_.config);
+  }
+
+  // Publishes attention, recurrent, and scalar state at the same boundary
+  // and records the bytes copied on write.
+  void commit() noexcept {
+    publish_attention();
+    publish_recurrent();
+    published_.position = position_;
+    published_.rng_state = rng_state_;
+    context_.ledger.record_copy(detail::CopyKind::Mutation, copied_bytes_);
+  }
+
+ private:
+  struct Attention {
+    std::size_t page_tokens = 0;
+    std::size_t published_pages = 0;
+    // The published tail page is referenced only by this branch.
+    bool tail_exclusive = false;
+    // Copy of a shared, partially filled published tail page.
+    std::shared_ptr<detail::TokenPage> cow_tail;
+    // Pages beyond the published ones, in order.
+    std::vector<std::shared_ptr<detail::TokenPage>> new_pages;
+  };
+
+  struct Recurrent {
+    // The published buffer is referenced only by this branch.
+    bool exclusive = false;
+    // Copy of a shared published buffer, made at the first token.
+    std::shared_ptr<detail::RecurrentBuffer> fresh;
+    // Private working copy of an exclusive published buffer.
+    std::vector<std::int64_t> working;
+    // The staged values: `fresh` or `working`, once the first token applies.
+    std::span<std::int64_t> values;
+  };
+
+  void begin_attention() {
+    attention_.page_tokens = context_.config.attention_page_tokens;
+    attention_.published_pages = published_.pages.size();
+    const std::uint64_t end = position_ + capacity_;
+    const std::size_t needed_pages =
+        static_cast<std::size_t>(end / attention_.page_tokens +
+                                 (end % attention_.page_tokens != 0 ? 1U : 0U));
+    // Reserving page-table capacity up front keeps publication
+    // allocation-free.
+    published_.pages.reserve(needed_pages);
+    // A page or buffer referenced only by this branch can be updated without
+    // a copy. Owner counts can only fall while this branch is Advancing.
+    attention_.tail_exclusive = attention_.published_pages != 0 &&
+                                published_.pages.back().use_count() == 1;
+    attention_.new_pages.reserve(needed_pages - attention_.published_pages);
+  }
+
+  void begin_recurrent() noexcept {
+    recurrent_.exclusive = published_.recurrent.use_count() == 1;
+  }
+
+  // Called before the first token is applied.
+  void stage_recurrent_copy() {
+    if (recurrent_.exclusive) {
+      recurrent_.working = published_.recurrent->values;
+      recurrent_.values = recurrent_.working;
+    } else {
+      // First independent mutation of shared recurrent state: copy it.
+      recurrent_.fresh =
+          allocate_recurrent(context_, published_.recurrent->values);
+      recurrent_.values = recurrent_.fresh->values;
+      copied_bytes_ += static_cast<std::uint64_t>(recurrent_.values.size()) *
+                       sizeof(std::int64_t);
+    }
+  }
+
+  void write_attention(TokenId token) {
+    const std::size_t page_tokens = attention_.page_tokens;
+    const auto page_index = static_cast<std::size_t>(position_ / page_tokens);
+    const auto slot = static_cast<std::size_t>(position_ % page_tokens);
+    detail::TokenPage* page = nullptr;
+    if (page_index < attention_.published_pages) {
+      // Only the published tail page can still have free slots.
+      if (attention_.tail_exclusive) {
+        page = published_.pages.back().get();
+      } else {
+        if (!attention_.cow_tail) {
+          const auto filled =
+              static_cast<std::size_t>(published_.position % page_tokens);
+          attention_.cow_tail = allocate_page(context_);
+          std::copy_n(published_.pages.back()->tokens.begin(), filled,
+                      attention_.cow_tail->tokens.begin());
+          copied_bytes_ += static_cast<std::uint64_t>(filled) * sizeof(TokenId);
+        }
+        page = attention_.cow_tail.get();
+      }
+    } else {
+      const std::size_t staged_index = page_index - attention_.published_pages;
+      if (staged_index == attention_.new_pages.size()) {
+        attention_.new_pages.push_back(allocate_page(context_));
+      }
+      page = attention_.new_pages[staged_index].get();
+    }
+    page->tokens[slot] = token;
+  }
+
+  void publish_attention() noexcept {
+    if (attention_.cow_tail) {
+      published_.pages.back() = std::move(attention_.cow_tail);
+    }
+    for (auto& page : attention_.new_pages) {
+      published_.pages.push_back(std::move(page));
+    }
+  }
+
+  void publish_recurrent() noexcept {
+    if (recurrent_.fresh) {
+      published_.recurrent = std::move(recurrent_.fresh);
+    } else if (applied_ != 0) {
+      std::copy(recurrent_.working.begin(), recurrent_.working.end(),
+                published_.recurrent->values.begin());
+    }
+  }
+
+  RuntimeContext& context_;
+  Snapshot::State& published_;
+  std::size_t capacity_;
+  Attention attention_;
+  Recurrent recurrent_;
+  std::uint64_t position_;
+  std::uint64_t rng_state_;
+  std::size_t applied_ = 0;
+  std::uint64_t copied_bytes_ = 0;
+};
+
 }  // namespace
 
 void Branch::abandon_noexcept() noexcept {
@@ -1090,13 +1283,11 @@ Result<AdvanceResult> detail::OperationRunner::execute(
     Control& control,
     std::span<const TokenId> token_ids,
     OperationState* operation) {
-  // The operation stages every change outside the published state: new or
-  // copy-on-write pages, a private recurrent copy, and the scalar components.
-  // Writes into an exclusively owned tail page only touch slots at or beyond
-  // the published position, which no reader can observe. Publication below
-  // assigns all components together, so a failure or cancellation at any
-  // point (budget, allocation, injected fault) leaves the branch at its prior
-  // boundary and the staged storage is reclaimed when it goes out of scope.
+  // The operation stages every change outside the published state (see
+  // ReferenceStage) and publishes all components together, so a failure or
+  // cancellation at any point (budget, allocation, injected fault) leaves the
+  // branch at its prior boundary and the staged storage is reclaimed when it
+  // goes out of scope.
   const auto& hooks = context.config.test_hooks;
   try {
     if (hooks) {
@@ -1127,112 +1318,24 @@ Result<AdvanceResult> detail::OperationRunner::execute(
       }
       return result;
     }
-    Snapshot::State& published = control.state;
-    const std::size_t page_tokens = context.config.attention_page_tokens;
-    const std::uint64_t start = published.position;
-    const std::size_t published_pages = published.pages.size();
-    const std::uint64_t end = start + token_ids.size();
-    const std::size_t needed_pages = static_cast<std::size_t>(
-        end / page_tokens + (end % page_tokens != 0 ? 1U : 0U));
-    // Reserving page-table capacity up front keeps publication allocation-free.
-    published.pages.reserve(needed_pages);
-
-    // A page or buffer referenced only by this branch can be updated without a
-    // copy. Owner counts can only fall while this branch is Advancing.
-    const bool tail_exclusive =
-        published_pages != 0 && published.pages.back().use_count() == 1;
-    const bool recurrent_exclusive = published.recurrent.use_count() == 1;
-
-    std::shared_ptr<TokenPage> cow_tail;
-    std::vector<std::shared_ptr<TokenPage>> new_pages;
-    new_pages.reserve(needed_pages - published_pages);
-    std::shared_ptr<RecurrentBuffer> fresh_recurrent;
-    std::vector<std::int64_t> working;
-    std::span<std::int64_t> recurrent_values;
-    std::uint64_t copied_bytes = 0;
-    std::uint64_t position = start;
-    std::uint64_t rng_state = published.rng_state;
-
-    std::size_t applied_tokens = 0;
+    // Reference model: stage the tokens one at a time, with the failure
+    // injection and cancellation checks between tokens, then publish.
+    ReferenceStage stage(context, control.state, token_ids.size());
     for (const TokenId token : token_ids) {
-      if (applied_tokens == 0) {
-        if (recurrent_exclusive) {
-          working = published.recurrent->values;
-          recurrent_values = working;
-        } else {
-          // First independent mutation of shared recurrent state: copy it.
-          fresh_recurrent =
-              allocate_recurrent(context, published.recurrent->values);
-          recurrent_values = fresh_recurrent->values;
-          copied_bytes += static_cast<std::uint64_t>(recurrent_values.size()) *
-                          sizeof(std::int64_t);
-        }
-      }
-      const auto page_index = static_cast<std::size_t>(position / page_tokens);
-      const auto slot = static_cast<std::size_t>(position % page_tokens);
-      TokenPage* page = nullptr;
-      if (page_index < published_pages) {
-        // Only the published tail page can still have free slots.
-        if (tail_exclusive) {
-          page = published.pages.back().get();
-        } else {
-          if (!cow_tail) {
-            const auto filled = static_cast<std::size_t>(start % page_tokens);
-            cow_tail = allocate_page(context);
-            std::copy_n(published.pages.back()->tokens.begin(), filled,
-                        cow_tail->tokens.begin());
-            copied_bytes +=
-                static_cast<std::uint64_t>(filled) * sizeof(TokenId);
-          }
-          page = cow_tail.get();
-        }
-      } else {
-        const std::size_t staged_index = page_index - published_pages;
-        if (staged_index == new_pages.size()) {
-          new_pages.push_back(allocate_page(context));
-        }
-        page = new_pages[staged_index].get();
-      }
-      page->tokens[slot] = token;
-      apply_token(recurrent_values, rng_state, position, token);
-      ++position;
-      ++applied_tokens;
-      if (hooks && hooks->fail_after_token_count(applied_tokens)) {
+      stage.apply(token);
+      if (hooks && hooks->fail_after_token_count(stage.applied())) {
         throw std::bad_alloc();
       }
       if (operation != nullptr) {
-        pause(*operation, AsyncPoint::AfterTokens, applied_tokens);
+        pause(*operation, AsyncPoint::AfterTokens, stage.applied());
         if (operation->cancel_requested.load(std::memory_order_acquire)) {
           throw AdvanceCancelled();
         }
       }
     }
-
-    const std::span<const std::int64_t> final_recurrent =
-        applied_tokens == 0
-            ? std::span<const std::int64_t>(published.recurrent->values)
-            : std::span<const std::int64_t>(recurrent_values);
-    AdvanceResult result{
-        position,
-        logits_for(position, rng_state, final_recurrent, context.config)};
-
-    // Commit: publish attention, recurrent, and scalar state at the same
-    // boundary. Nothing below can fail or be cancelled.
-    if (cow_tail) {
-      published.pages.back() = std::move(cow_tail);
-    }
-    for (auto& page : new_pages) {
-      published.pages.push_back(std::move(page));
-    }
-    if (fresh_recurrent) {
-      published.recurrent = std::move(fresh_recurrent);
-    } else if (applied_tokens != 0) {
-      std::copy(working.begin(), working.end(),
-                published.recurrent->values.begin());
-    }
-    published.position = position;
-    published.rng_state = rng_state;
-    context.ledger.record_copy(CopyKind::Mutation, copied_bytes);
+    AdvanceResult result{stage.position(), stage.logits()};
+    // Nothing below can fail or be cancelled.
+    stage.commit();
     return result;
   } catch (const AdvanceCancelled&) {
     return cancelled_error("before it committed");
