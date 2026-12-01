@@ -31,7 +31,7 @@ Reported for each mode:
 | prefix build | Time of step 1. |
 | total | Sum of all phase times above, steps 1 to 5. |
 | total S/E | Median Shared total divided by median EagerCopy total. |
-| peak live bytes | Largest `live_attention_bytes + live_recurrent_bytes` from `Runtime::memory_stats()`, sampled after steps 1, 2, the first advances and step 3. Pages count at full capacity. |
+| peak live bytes | Largest `live_attention_bytes + live_recurrent_bytes` from `Runtime::memory_stats()`, sampled after steps 1, 2, the first advances and step 3. Pages count at full capacity. The benchmark runs with the sliding window off (`window_tokens` 0), so there are no window bytes; `live_window_bytes` is not part of this column. |
 | fork / KEEP / mutation copied | Change in `fork_copied_bytes`, `keep_copied_bytes` and `mutation_copied_bytes` from the end of step 1 to the end of step 5. |
 
 Method:
@@ -69,8 +69,13 @@ copy-on-write is exercised by the `--quick` grid (P = 70) but not timed here.
   `recurrent_width` integers.
 - Comparison with another engine's prefix or state sharing. The comparison
   with an existing backend's sharing that a full study would need was not done.
-- Concurrency, cancellation, asynchronous reclaim, replay, window components,
-  or branch depth beyond one level.
+- Concurrency, cancellation, asynchronous reclaim, replay, or branch depth
+  beyond one level.
+- The sliding-window component: every case runs with `window_tokens` 0, and
+  there are no window rows.
+- `sample_and_advance` end to end. Only the sampling kernel on its own was
+  timed (see [sampling kernel timing](#sampling-kernel-timing)); the
+  llama.cpp generation timing is on [the llama.cpp page](LLAMA_CPP.md#generation-timing).
 - Allocator-reserved or resident memory. Byte figures are the runtime's own
   accounting; handle and page-table metadata is not counted.
 - The transient extra copy inside an EagerCopy KEEP (the snapshot copy exists
@@ -442,6 +447,27 @@ with 256-token pages (about 0.2 µs at every P). This is consistent with
 `advance` reserving the page table to the exact size it needs, which
 reallocates the whole table each time a branch starts a new page. That
 explanation comes from reading the code and was not measured separately.
+Since the recorded run, an advance grows the page table geometrically
+instead; the benchmark has not been rerun on that code, so the figures above
+describe the recorded commit only.
+
+## Sampling kernel timing
+
+This is a separate measurement, not part of `branchforge_benchmark` and not
+of the recorded run above. One run on an Apple M2 Pro, Apple Clang 17, `-O3`:
+the time the internal sampling kernel takes to choose one token from a logit
+vector, per sampled token, with temperature 0.8 in every column except
+greedy:
+
+| Vocabulary | Greedy | T > 0 | top-k 40 | top-p 0.9 |
+|---|---|---|---|---|
+| 128 | 0.17 µs | 2.0 µs | 1.5 µs | 3.7 µs |
+| 32k | 38 µs | 381 µs | 302 µs | 2.85 ms |
+| 131k | 154 µs | 1.53 ms | 0.91 ms | 13.1 ms |
+
+Top-p sorts all candidates and is not optimised. The figures cover only the
+choice of a token, not the model computation or the rest of
+`sample_and_advance`.
 
 ## Limits
 

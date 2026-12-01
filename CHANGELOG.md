@@ -9,47 +9,52 @@ package accepts only requests for the same major and minor version.
 
 ### Added
 
-- `branchforge_golden_tests`, which pins the reference model's 0.3.0 states,
-  logits and memory statistics to fixed digests, and an `ubuntu-24.04-arm`
-  GCC 13 Release CI job.
+- `Runtime::sample_and_advance(branch, SamplingConfig)`: a synchronous
+  sampler (temperature, 0 for greedy; top-k; top-p; `max_tokens`; stop
+  tokens) returning `SampleResult` (position, fed tokens, optional stop
+  token, logits). Each sampled token, including a greedy choice and a stop
+  token, uses one draw of the branch's sampling stream; a stop token is
+  reported, not fed. The result equals the loop of one-token `advance` calls
+  with the same choices, so it does not depend on how a generation is split
+  into calls, and the call is all or nothing. Token selection is an integer
+  approximation of softmax sampling that gave the same tokens for the same
+  logits on the four CI configurations it is tested on. Works on the reference model and the llama.cpp
+  backend; on llama.cpp a generation copies the branch's sequence once and
+  decodes one token per call, a branch at position 0 has no logits
+  (`InvalidArgument` for `max_tokens` >= 1), and results equal the one-token
+  loop bit for bit with per-sequence caches, not one multi-token advance.
+  See docs/REFERENCE.md.
+- Sampling streams: `SamplingStream` (seed, stream id, draws) as
+  `StateView::sampling`, and `Runtime::fork(snapshot, ForkOptions)` with
+  `StreamMode::Split` (the default, also used by `fork(snapshot)`: the k-th
+  Split fork of a snapshot gets its own child stream), `Clone` (the
+  snapshot's stream) and `Seed` (a new stream from `ForkOptions::seed`). A
+  root snapshot has the stream (0, 0, 0) and KEEP preserves a branch's
+  stream; `advance` never draws.
 - A sliding-window component in the reference model, off by default:
-  `Config::window_tokens` (0 disables it; at most 1 << 20),
-  `StateView::window_state` (oldest to newest, `min(position, W)` entries)
-  and `MemoryStats::live_window_buffers` / `live_window_bytes`. The window
-  feeds the recurrent update and the logits. Shared mode shares it at fork
-  and copies all W x 8 bytes at the first token-applying advance; EagerCopy
-  copies it at fork and KEEP. Window bytes count toward
+  `Config::window_tokens` (W; 0 disables it, at most 1 << 20),
+  `StateView::window_state` and `MemoryStats::live_window_buffers` /
+  `live_window_bytes`. The window feeds the recurrent update and the
+  logits. Shared mode shares the ring at fork and copies its W x 8 bytes at
+  a branch's first token-applying advance while it is still shared;
+  EagerCopy copies it at fork and KEEP. Window bytes count toward
   `max_live_state_bytes`, `shared_bytes` and the copied-byte counters. With
-  W = 0 every output and statistic is unchanged. A model backend runtime
-  rejects a non-zero `window_tokens` with `InvalidArgument`.
-- A synchronous sampler: `Runtime::sample_and_advance(branch, config)` with
-  `SamplingConfig` (temperature, 0 for greedy; top-k; top-p; `max_tokens`;
-  stop tokens) returning `SampleResult` (position, fed tokens, optional stop
-  token, logits at the new boundary). Each sampled token, including a stop
-  token and a greedy choice, uses one draw of the branch's sampling stream;
-  a stop token is reported and not fed. The result equals a loop of
-  one-token `advance` calls with the same choices, so it does not depend on
-  how a generation is split into calls. The call is all or nothing: any
-  failure leaves the branch, its stream and the live storage figures
-  unchanged. Token selection is a platform-independent integer
-  approximation of softmax sampling. Implemented for the reference model and
-  the llama.cpp backend. On llama.cpp a generation copies the branch's
-  sequence once and decodes one token per `llama_process` call, so with
-  per-sequence caches it equals the loop of one-token advances bit for bit
-  (not one multi-token advance); a branch at the root has no logits, so
-  `max_tokens` >= 1 there is `InvalidArgument`.
-- Sampling streams: `SamplingStream` (seed, stream id, draws), reported as
-  `StateView::sampling` (appended after `window_state`). A root snapshot
-  has the stream (0, 0, 0), KEEP preserves a branch's stream, and
-  `advance` never draws. `Runtime::fork(snapshot, ForkOptions)` selects how
-  the branch's stream is derived: `StreamMode::Split` (the default, also
-  used by `fork(snapshot)`) gives the k-th Split fork of a snapshot its own
-  child stream, where k counts earlier successful Split forks of that
-  snapshot (all root snapshots of a runtime count together; concurrent
-  forks take their indices in an unspecified order); `Clone` copies the
-  snapshot's stream; `Seed` starts at (`ForkOptions::seed`, 0, 0). A
-  nonzero seed with another mode is `InvalidArgument`. Forking never
-  changes the snapshot or its `inspect` result.
+  W = 0, states, logits and memory figures are those of 0.3.0. Not
+  available on the llama.cpp backend.
+- Tests: `branchforge_golden_tests` (pins the reference model's 0.3.0
+  states, logits and memory statistics to fixed digests),
+  `branchforge_sampler_kernel_tests` and `branchforge_sampler_tests`, and
+  sampling tests in `branchforge_llama_cpp_tests`.
+- An `ubuntu-24.04-arm` GCC 13 Release job in CI and in the release
+  workflow's test matrix.
+
+### Changed
+
+- `StateView` gains `window_state` and `sampling`, and `MemoryStats` gains
+  `live_window_buffers` and `live_window_bytes`, all appended after the
+  existing fields. Code that uses the installed package must be rebuilt.
+- `scripts/check_install.py` also checks `sample_and_advance` from the
+  out-of-tree consumer against the one-token loop.
 
 ## [0.3.0] - 2026-11-30
 

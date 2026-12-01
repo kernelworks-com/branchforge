@@ -4,15 +4,18 @@ This page states what the CPU reference runtime does today, as implemented in
 [`src/branchforge.cpp`](../src/branchforge.cpp). Every row names the test that
 demonstrates it: synchronous behavior in
 [`tests/runtime_tests.cpp`](../tests/runtime_tests.cpp), asynchronous
-operations in [`tests/async_tests.cpp`](../tests/async_tests.cpp). Rows marked
+operations in [`tests/async_tests.cpp`](../tests/async_tests.cpp), sampling
+and fork stream modes in [`tests/sampler_tests.cpp`](../tests/sampler_tests.cpp). Rows marked
 *code only* follow from the implementation but no test exercises them yet.
 Ownership and API notes are in the [technical reference](REFERENCE.md).
 
 A runtime created by the optional llama.cpp backend follows the same states,
 transitions and checks, tested in `tests/llama_cpp_tests.cpp`. It adds
 `ResourceExhausted` cases (`fork` and `root_snapshot` when every state slot
-is in use, `advance` when the unified cache is full) and reports position and
-token history only; see [the llama.cpp backend page](LLAMA_CPP.md). Its
+is in use, `advance` and `sample_and_advance` when the unified cache is full),
+rejects `sample_and_advance` with `max_tokens >= 1` at position 0 with
+`InvalidArgument` because no logits exist there, and reports position, token
+history and sampling stream only; see [the llama.cpp backend page](LLAMA_CPP.md). Its
 asynchronous operations check for cancellation at engine-chunk boundaries
 rather than after every token.
 
@@ -23,7 +26,7 @@ A branch's runtime-side record is in exactly one state:
 | State | Meaning |
 |---|---|
 | Ready | At a completed token boundary; may be advanced, inspected, kept or discarded. |
-| Advancing | An advance holds the branch: a synchronous `advance` call, or an `advance_async` operation from submission until it finishes (Pending or Running). Internal only: other calls on the branch see `Busy`. |
+| Advancing | An advance holds the branch: a synchronous `advance` or `sample_and_advance` call, or an `advance_async` operation from submission until it finishes (Pending or Running). Internal only: other calls on the branch see `Busy`. |
 | Kept | Finalized by KEEP. Its state was published as a snapshot and the branch storage cleared. |
 | Discarded | Finalized by DISCARD, by destroying the handle, or by move-assigning over it. |
 
@@ -55,14 +58,17 @@ before `status()` reports a final value or `wait()` returns. An empty
 
 | From | Operation | Result | Test |
 |---|---|---|---|
-| — | `root_snapshot()` | New valid snapshot: position 0, empty attention history, recurrent state of `recurrent_width` zeros, RNG state `seed`. Each call gets a new id. | `test_independent_branches_and_keep` |
+| — | `root_snapshot()` | New valid snapshot: position 0, empty attention history, recurrent state of `recurrent_width` zeros, RNG state `seed`, sampling stream (0, 0, 0), and with `window_tokens` W > 0 a ring of W zero entries (`window_state` empty). Each call gets a new id. | `test_independent_branches_and_keep`, `test_fork_stream_modes` |
 | valid snapshot | copy the `Snapshot` | Both handles valid, same id, same immutable state. | `test_independent_branches_and_keep` |
 | valid snapshot | `reset()` | Handle becomes empty (`valid()` false, `id()` 0). Other copies are unaffected. | *code only* |
-| valid snapshot | `fork(snapshot)` | New active branch, Ready, at the snapshot's boundary (storage is shared or copied depending on `Config::storage_mode`). The snapshot is unchanged. | `test_independent_branches_and_keep` |
+| valid snapshot | `fork(snapshot)` | New active branch, Ready, at the snapshot's boundary (storage is shared or copied depending on `Config::storage_mode`). Its sampling stream is the snapshot's next Split child, and the snapshot's split index grows by one. The snapshot, including `inspect(snapshot)`, is unchanged. | `test_independent_branches_and_keep`, `test_fork_stream_modes` |
+| valid snapshot | `fork(snapshot, options)` | As `fork(snapshot)`, with the stream chosen by `options.stream`: Split as above; Clone copies the snapshot's stream; Seed starts at (`options.seed`, 0, 0). Clone and Seed take no split index. | `test_fork_stream_modes`, `test_keep_restarts_counter` |
 | Ready | `advance(branch, tokens)`, n ≥ 1 valid tokens | Ready → Advancing → Ready. Exactly those tokens are applied in order; position grows by n. Returns the new position and `vocabulary_size` logits. Siblings and the source snapshot are unchanged. | `test_independent_branches_and_keep`, `test_full_state_and_logits_match_eager_reference` |
 | Ready | `advance(branch, {})` | Ready, state unchanged; returns logits for the current boundary. | `test_supplied_tokens_and_atomic_failures` |
+| Ready | `sample_and_advance(branch, config)`, `max_tokens` m ≥ 1 | Ready → Advancing → Ready. Samples up to m tokens, one draw each, and feeds each to the branch; a sampled stop token ends the call and is reported, not fed. Position grows by the number fed, `draws` by the number sampled. Equal, bit for bit, to the loop of `advance(branch, {})`, one sampled token, `advance(branch, {token})`. | `test_call_splitting`, `test_stop_greedy_and_zero` |
+| Ready | `sample_and_advance(branch, config)`, `max_tokens` 0 | Ready, state and stream unchanged; returns the current logits. | `test_stop_greedy_and_zero` |
 | Ready | `inspect(branch)` | Ready, unchanged; returns a copy of the state. | `test_independent_branches_and_keep` |
-| Ready | `discard_or_keep(branch, Keep)` | Kept. Returns a new snapshot (new id) of the current boundary; the handle becomes finalized and the slot is released. | `test_independent_branches_and_keep` |
+| Ready | `discard_or_keep(branch, Keep)` | Kept. Returns a new snapshot (new id) of the current boundary, including the branch's sampling stream, with a split index of its own starting at 0; the handle becomes finalized and the slot is released. | `test_independent_branches_and_keep`, `test_keep_restarts_counter` |
 | Kept snapshot | `fork`, then `advance` the child | The child evolves; the kept snapshot is unchanged. | `test_independent_branches_and_keep` |
 | Ready | `discard_or_keep(branch, Discard)` | Discarded. Returns an empty `optional`; the handle becomes finalized and the slot is released. | `test_independent_branches_and_keep` |
 | Ready | destroy the handle | Discarded; slot released. | `test_raii_releases_unfinalized_branch` |
@@ -102,7 +108,7 @@ first matching row determines the code.
 | Runtime is moved-from | `InvalidHandle` | unchanged | *code only* |
 | Branch handle is empty (default or moved-from) | `InvalidHandle` | unchanged | `test_checked_contexts_and_handles` |
 | Branch belongs to another runtime | `WrongRuntime` | unchanged | `test_checked_contexts_and_handles` |
-| Another call holds the branch, or an asynchronous operation on it is Pending or Running | `Busy` | unchanged; the in-flight call or operation completes normally | `test_busy_is_deterministic`, `require_busy` in `tests/async_tests.cpp` |
+| Another call holds the branch, or an asynchronous operation on it is Pending or Running | `Busy` | unchanged; the in-flight call or operation completes normally | `test_busy_is_deterministic`, `require_busy` in `tests/async_tests.cpp`, `test_busy` in `tests/sampler_tests.cpp` |
 | Branch was kept or discarded (including after slot reuse) | `StaleHandle` | unchanged | `test_independent_branches_and_keep` |
 | Position plus token count would exceed `max_position` | `PositionLimit` | unchanged (checked before any token is applied) | `test_supplied_tokens_and_atomic_failures` |
 | A token ID is `>= vocabulary_size` | `InvalidToken` | unchanged (checked before any token is applied) | `test_supplied_tokens_and_atomic_failures` |
@@ -137,6 +143,29 @@ Backpressure is fail-fast: no call waits for memory, a budget, or a llama.cpp
 state slot. A branch has at most one outstanding operation, so the queue
 never holds more operations than there are live branches.
 
+### `sample_and_advance(branch, config)`
+
+| Condition | `ErrorCode` | State after | Test |
+|---|---|---|---|
+| Runtime is moved-from | `InvalidHandle` | unchanged | `test_validation` |
+| Branch handle is empty | `InvalidHandle` | unchanged | `test_validation` |
+| Branch belongs to another runtime | `WrongRuntime` | unchanged | `test_validation` |
+| Another call holds the branch, or an asynchronous operation on it is Pending or Running | `Busy` | unchanged; the other call or operation completes normally | `test_busy` in `tests/sampler_tests.cpp` |
+| Branch was kept or discarded | `StaleHandle` | unchanged | `test_validation` |
+| `temperature` negative, NaN, infinite, or so small that `1.4426950408889634 / temperature` is not finite | `InvalidArgument` | unchanged | `test_validation` |
+| `top_p` NaN or outside (0, 1] | `InvalidArgument` | unchanged | `test_validation` |
+| `vocabulary_size` above 2^23 | `InvalidArgument` | unchanged | `test_validation` |
+| A stop token `>= vocabulary_size` | `InvalidToken` | unchanged | `test_validation` |
+| `max_tokens >= 1` on a model-backend state without logits (llama.cpp at position 0) | `InvalidArgument` | unchanged | `test_backend_streams_and_defaults`; `test_generation_stop_tokens_and_zero` in `tests/llama_cpp_tests.cpp` |
+| Position plus `max_tokens` would exceed `max_position`, even if a stop token would end the call earlier | `PositionLimit` | unchanged (checked before sampling) | `test_validation` |
+| Allocation fails or `Config::max_live_state_bytes` would be exceeded while feeding a token | `ResourceExhausted` | unchanged, including the sampling stream; a retry gives the identical result | `test_failure_atomicity`, `test_budget_failure_mid_generation` |
+| Logits from a model backend contain NaN or +inf, or no finite value | `InternalFailure` | unchanged, including the sampling stream | `test_backend_generation` |
+| Any other exception while computing | `InternalFailure` | unchanged | *code only* |
+
+The configuration rows apply even when `max_tokens` is 0. Tokens chosen
+before a failure are not reported. There is no asynchronous form, so no
+`Cancelled` result.
+
 ### `Operation`
 
 | Call and condition | Result | Test |
@@ -164,15 +193,23 @@ snapshot boundary. When KEEP races an asynchronous advance from another
 thread, the kept snapshot holds either the complete prior boundary or the
 complete new one (`test_keep_discard_race`).
 
-### `fork(snapshot)`
+### `fork(snapshot)` and `fork(snapshot, options)`
+
+`fork(snapshot)` is `fork(snapshot, ForkOptions{})` and has the same rows,
+except the two option rows, which cannot occur for it. A rejected fork takes
+no split index.
 
 | Condition | `ErrorCode` | State after | Test |
 |---|---|---|---|
-| Runtime is moved-from | `InvalidHandle` | unchanged | *code only* |
-| Snapshot is empty | `InvalidHandle` | unchanged | *code only* |
-| Snapshot belongs to another runtime | `WrongRuntime` | unchanged | `test_checked_contexts_and_handles` |
-| A test hook forces generation 0 | `InvalidArgument` | unchanged | *code only* |
-| Registry slot or branch state cannot be allocated | `ResourceExhausted` | no branch created; a claimed slot is returned | *code only* |
+| Runtime is moved-from | `InvalidHandle` | unchanged | `test_validation` |
+| Snapshot is empty | `InvalidHandle` | unchanged | `test_validation` |
+| Snapshot belongs to another runtime | `WrongRuntime` | unchanged | `test_checked_contexts_and_handles`, `test_validation` |
+| `options.stream` is not Split, Clone or Seed | `InvalidArgument` | unchanged | `test_fork_stream_modes` |
+| `options.seed` is nonzero and `options.stream` is not Seed | `InvalidArgument` | unchanged | `test_fork_stream_modes` |
+| The snapshot state has no split counter (an internal fault; Split only) | `InternalFailure` | unchanged | *code only* |
+| A test hook forces generation 0 | `InvalidArgument` | unchanged | `test_failed_fork_takes_no_index` |
+| Branch state cannot be allocated or copied (EagerCopy), or `max_live_state_bytes` would be exceeded | `ResourceExhausted` | no branch created | `test_failed_fork_takes_no_index` |
+| Registry slot cannot be allocated | `ResourceExhausted` | no branch created; a claimed slot is returned | *code only* |
 
 ### `inspect`, `root_snapshot` and `Runtime::create`
 
@@ -189,6 +226,8 @@ complete new one (`test_keep_discard_race`).
 | `Runtime::create` with `vocabulary_size == 0` | `InvalidArgument` | `test_checked_contexts_and_handles` |
 | `Runtime::create` with `recurrent_width == 0` or an empty `adapter_id` | `InvalidArgument` | *code only* |
 | `Runtime::create` with `async_worker_threads == 0` | `InvalidArgument` | `test_operation_handle_rules` |
+| `Runtime::create` with `window_tokens` above 2^20 | `InvalidArgument` | *code only* |
+| A model-backend runtime created with a nonzero `window_tokens` (not reachable through `LlamaCppConfig`, which has no window field) | `InvalidArgument` | *code only* |
 
 The `Runtime(Config)` constructor throws `std::invalid_argument` for the same
 invalid configurations instead of returning an error (*code only*). Inspection
@@ -206,8 +245,8 @@ of the following exist, and no code path produces them:
 | Stopping work already inside the model engine | Not implemented. A cancel is only observed between tokens (reference model) or between llama.cpp chunks of up to 512 tokens. |
 | Waiting backpressure policies | Not implemented. Exhausted budgets and slots fail at once with `ResourceExhausted`. |
 | Caller-supplied executors, completion callbacks, priorities | Not implemented. Each runtime runs operations first in, first out on its own `Config::async_worker_threads` threads. |
-| Sampler API (`sample_and_advance`) | Not implemented. `advance` only consumes supplied token IDs. |
-| RNG stream splitting for new branches | Not implemented. `fork` copies the RNG state verbatim, so sibling branches start with identical RNG state (see `test_full_state_and_logits_match_eager_reference`). |
+| Asynchronous sampling, cancelling a generation | Not implemented. `sample_and_advance` is synchronous only; there is no `sample_and_advance_async`. |
+| Sliding window on a model backend | Not implemented. The window exists in the reference model only. |
 
 `ErrorCode` values used by the runtime today are `InvalidArgument`,
 `InvalidHandle`, `StaleHandle`, `WrongRuntime`, `Busy`, `InvalidToken`,

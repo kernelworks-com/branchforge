@@ -4,7 +4,8 @@
 Steps: configure, build and install this source tree into <workdir>/prefix;
 check the installed layout; copy the prefix to a path containing a space;
 configure, build and run an out-of-tree consumer that uses
-find_package(branchforge CONFIG REQUIRED); confirm that a request for a
+find_package(branchforge CONFIG REQUIRED) and checks sample_and_advance
+against the public one-token loop; confirm that a request for a
 different minor version is rejected; run the installed branchforge_demo.
 
 Needs only Python's standard library, CMake and a C++20 compiler. Nothing is
@@ -55,6 +56,98 @@ CONSUMER_MAIN = '''#include <branchforge/branchforge.hpp>
 #include <cstring>
 #include <iostream>
 #include <utility>
+#include <vector>
+
+namespace bf = branchforge;
+
+bool same_bits(const std::vector<float>& a, const std::vector<float>& b) {
+  return a.size() == b.size() &&
+         (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0);
+}
+
+bool same_model_state(const bf::StateView& a, const bf::StateView& b) {
+  return a.position == b.position && a.attention_tokens == b.attention_tokens &&
+         a.recurrent_state == b.recurrent_state && a.rng_state == b.rng_state &&
+         a.window_state == b.window_state;
+}
+
+// sample_and_advance must equal the public one-token loop: advance(branch, {}),
+// choose a token from the logits, advance(branch, {token}).
+int check_sampling(const bf::Runtime& runtime, const bf::Snapshot& start) {
+  const bf::ForkOptions clone{bf::StreamMode::Clone, 0};
+  const bf::ForkOptions seeded{bf::StreamMode::Seed, 42};
+
+  // Greedy: the loop can pick the token itself (largest logit, lowest id).
+  auto g = runtime.fork(start, clone);
+  auto l = runtime.fork(start, clone);
+  if (!g || !l) return 10;
+  bf::SamplingConfig greedy;
+  greedy.temperature = 0.0;
+  greedy.max_tokens = 4;
+  auto generated = runtime.sample_and_advance(g.value(), greedy);
+  if (!generated || generated.value().tokens.size() != 4) return 11;
+  std::vector<bf::TokenId> chosen;
+  std::vector<float> logits;
+  for (int step = 0; step < 4; ++step) {
+    auto current = runtime.advance(l.value(), {});
+    if (!current) return 12;
+    const std::vector<float>& z = current.value().logits;
+    bf::TokenId best = 0;
+    for (bf::TokenId t = 1; t < z.size(); ++t) {
+      if (z[t] > z[best]) best = t;
+    }
+    chosen.push_back(best);
+    const std::array<bf::TokenId, 1> one{best};
+    auto next = runtime.advance(l.value(), one);
+    if (!next) return 13;
+    logits = next.value().logits;
+  }
+  auto gv = runtime.inspect(g.value());
+  auto lv = runtime.inspect(l.value());
+  auto sv = runtime.inspect(start);
+  if (!gv || !lv || !sv) return 14;
+  if (chosen != generated.value().tokens ||
+      !same_bits(logits, generated.value().logits) ||
+      !same_model_state(gv.value(), lv.value()) ||
+      gv.value().sampling.draws != sv.value().sampling.draws + 4) return 15;
+
+  // Temperature, top-k and top-p: one call of 6 equals 6 calls of 1 on the
+  // same stream, and feeding the tokens one at a time gives the same state.
+  auto a = runtime.fork(start, seeded);
+  auto b = runtime.fork(start, seeded);
+  auto c = runtime.fork(start, clone);
+  if (!a || !b || !c) return 16;
+  bf::SamplingConfig config;
+  config.temperature = 0.8;
+  config.top_k = 8;
+  config.top_p = 0.9;
+  config.max_tokens = 6;
+  auto whole = runtime.sample_and_advance(a.value(), config);
+  if (!whole || whole.value().tokens.size() != 6) return 17;
+  config.max_tokens = 1;
+  std::vector<bf::TokenId> pieces;
+  std::vector<float> piece_logits;
+  for (int step = 0; step < 6; ++step) {
+    auto piece = runtime.sample_and_advance(b.value(), config);
+    if (!piece || piece.value().tokens.size() != 1) return 18;
+    pieces.push_back(piece.value().tokens[0]);
+    piece_logits = piece.value().logits;
+    const std::array<bf::TokenId, 1> one{pieces.back()};
+    auto fed = runtime.advance(c.value(), one);
+    if (!fed || !same_bits(fed.value().logits, piece_logits)) return 19;
+  }
+  auto av = runtime.inspect(a.value());
+  auto bv = runtime.inspect(b.value());
+  auto cv = runtime.inspect(c.value());
+  if (!av || !bv || !cv) return 20;
+  if (pieces != whole.value().tokens ||
+      !same_bits(piece_logits, whole.value().logits) ||
+      !same_model_state(av.value(), bv.value()) ||
+      !same_model_state(av.value(), cv.value()) ||
+      av.value().sampling.seed != 42 || av.value().sampling.draws != 6 ||
+      bv.value().sampling.draws != 6) return 21;
+  return 0;
+}
 
 int main() {
   if (std::strcmp(BRANCHFORGE_VERSION_STRING, EXPECTED_VERSION) != 0) {
@@ -74,6 +167,7 @@ int main() {
   if (!kept || !kept.value().has_value() || branch.valid()) return 5;
   auto view = runtime.inspect(*kept.value());
   if (!view || view.value().position != 2) return 6;
+  if (const int failed = check_sampling(runtime, *kept.value())) return failed;
   std::cout << "consumer ok " << BRANCHFORGE_VERSION_STRING << '\\n';
   return 0;
 }
@@ -177,7 +271,7 @@ def main():
         raise RuntimeError(f'unexpected installed demo output:\n{demo}')
 
     print(f'PASS: {len(manifest)} installed files; relocated CMake consumer built '
-          f'and ran against branchforge {version}; {major}.{minor + 1} request '
+          f'and ran against branchforge {version} (sampling matched the one-token loop); {major}.{minor + 1} request '
           'rejected; installed demo ran')
 
 
