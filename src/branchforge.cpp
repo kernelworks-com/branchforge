@@ -955,8 +955,11 @@ void apply_token(std::span<std::int64_t> recurrent_state,
 // staged in an overlay that commit() writes into the ring.
 class ReferenceStage {
  public:
-  // At most `capacity` tokens can be applied. The page table is reserved for
-  // them up front, so that commit() does not allocate.
+  // At most `capacity` tokens can be applied. The capacity bounds only the
+  // window overlay, min(capacity, W) entries; nothing else is sized by it, so
+  // a generation allowed many tokens that stops after a few allocates for the
+  // few. apply() grows the page-table reservation as pages are added, so that
+  // commit() does not allocate.
   ReferenceStage(RuntimeContext& context,
                  Snapshot::State& published,
                  std::size_t capacity)
@@ -1057,21 +1060,30 @@ class ReferenceStage {
     std::uint64_t start = 0;
   };
 
-  void begin_attention() {
+  void begin_attention() noexcept {
     attention_.page_tokens = context_.config.attention_page_tokens;
     attention_.published_pages = published_.pages.size();
-    const std::uint64_t end = position_ + capacity_;
-    const std::size_t needed_pages =
-        static_cast<std::size_t>(end / attention_.page_tokens +
-                                 (end % attention_.page_tokens != 0 ? 1U : 0U));
-    // Reserving page-table capacity up front keeps publication
-    // allocation-free.
-    published_.pages.reserve(needed_pages);
     // A page or buffer referenced only by this branch can be updated without
     // a copy. Owner counts can only fall while this branch is Advancing.
     attention_.tail_exclusive = attention_.published_pages != 0 &&
                                 published_.pages.back().use_count() == 1;
-    attention_.new_pages.reserve(needed_pages - attention_.published_pages);
+  }
+
+  // Adds a staged page after the published ones. The published page table
+  // is reserved for it first, growing geometrically, so that
+  // publish_attention() can append every staged page without allocating.
+  // Reserving changes only the table's capacity, never its contents, and the
+  // table belongs to this advance while the branch is Advancing. On failure
+  // nothing is staged and the page is released.
+  void add_page() {
+    auto page = allocate_page(context_);
+    const std::size_t needed =
+        attention_.published_pages + attention_.new_pages.size() + 1;
+    if (published_.pages.capacity() < needed) {
+      published_.pages.reserve(
+          std::max(needed, 2 * published_.pages.capacity()));
+    }
+    attention_.new_pages.push_back(std::move(page));
   }
 
   void begin_recurrent() noexcept {
@@ -1208,7 +1220,7 @@ class ReferenceStage {
     } else {
       const std::size_t staged_index = page_index - attention_.published_pages;
       if (staged_index == attention_.new_pages.size()) {
-        attention_.new_pages.push_back(allocate_page(context_));
+        add_page();
       }
       page = attention_.new_pages[staged_index].get();
     }
@@ -1703,18 +1715,14 @@ Result<AdvanceResult> detail::OperationRunner::execute(
     }
     // Reference model: stage the tokens one at a time, with the failure
     // injection and cancellation checks between tokens, then publish.
-    // With test hooks the stage reserves room for W + 1 more tokens than
-    // are applied, so every hooked advance also commits a stage that stopped
-    // short of its capacity, as a generation loop that meets a stop token
-    // does. The reservation must not change any output.
+    // With test hooks the stage is allowed W more tokens than are applied,
+    // which makes its window overlay W entries long. Every hooked advance of
+    // fewer than W tokens then commits an overlay it filled only partly, as
+    // a generation that meets a stop token does. This must not change any
+    // output.
     std::size_t capacity = token_ids.size();
     if (hooks) {
-      const std::uint64_t slack =
-          static_cast<std::uint64_t>(context.config.window_tokens) + 1U;
-      if (slack <= std::numeric_limits<std::uint64_t>::max() -
-                       control.state.position - capacity) {
-        capacity += static_cast<std::size_t>(slack);
-      }
+      capacity += context.config.window_tokens;
     }
     ReferenceStage stage(context, control.state, capacity);
     for (const TokenId token : token_ids) {

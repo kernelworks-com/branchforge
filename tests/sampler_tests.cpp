@@ -17,13 +17,16 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <new>
 #include <optional>
 #include <set>
 #include <span>
@@ -32,6 +35,34 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+// The largest single allocation through operator new while tracking is on.
+// test_large_max_tokens uses it to show that a generation allowed about 2^32
+// tokens allocates for the tokens it feeds: an allocation sized by
+// max_tokens may succeed as untouched virtual memory, so success alone would
+// not reveal it.
+namespace {
+std::atomic<bool> g_track_allocations{false};
+std::atomic<std::size_t> g_largest_allocation{0};
+}  // namespace
+
+void* operator new(std::size_t size) {
+  if (g_track_allocations.load(std::memory_order_relaxed)) {
+    std::size_t largest = g_largest_allocation.load(std::memory_order_relaxed);
+    while (size > largest && !g_largest_allocation.compare_exchange_weak(
+                                 largest, size, std::memory_order_relaxed)) {
+    }
+  }
+  if (void* pointer = std::malloc(size == 0 ? 1 : size)) {
+    return pointer;
+  }
+  throw std::bad_alloc();
+}
+
+void operator delete(void* pointer) noexcept { std::free(pointer); }
+void operator delete(void* pointer, std::size_t) noexcept {
+  std::free(pointer);
+}
 
 namespace {
 
@@ -667,6 +698,100 @@ void test_budget_failure_mid_generation(StorageMode mode, std::size_t window) {
       sample(runtime, branch, sampling(1.0, 1), "first token within budget");
   require(same_sample(retried, first_token),
           "generation after a budget failure did not start from the same draw");
+}
+
+// A generation allowed about 2^32 tokens that meets a stop token after a few
+// allocates for the few: with one-token pages, sizing anything by max_tokens
+// would need tens of gigabytes. It matches the same generation with a small
+// max_tokens.
+void test_large_max_tokens(StorageMode mode, std::size_t window) {
+  Config config = make_config(mode, window, 1);
+  config.max_position = std::uint64_t{1} << 40;
+  Runtime runtime(config);
+  const Snapshot p = snapshot_at(runtime, pattern(5, 11));
+  // A seed whose fourth token does not occur among the first three.
+  std::uint64_t seed = 1;
+  Tokens probe;
+  for (;; ++seed) {
+    require(seed < 100, "no seed gives a clean stop");
+    Branch branch = take(runtime.fork(p, seeded(seed)), "probe");
+    probe = sample(runtime, branch, sampling(1.0, 4), "probe").tokens;
+    if (std::find(probe.begin(), probe.begin() + 3, probe[3]) ==
+        probe.begin() + 3) {
+      break;
+    }
+  }
+  const Tokens stop = {probe[3]};
+  for (const std::uint32_t max_tokens :
+       {std::numeric_limits<std::uint32_t>::max(),
+        std::numeric_limits<std::uint32_t>::max() - 1U, 1U << 31}) {
+    Branch small = take(runtime.fork(p, seeded(seed)), "small");
+    const SampleResult expected =
+        sample(runtime, small, sampling(1.0, 8, 0, 1.0, stop), "small");
+    require(expected.tokens.size() == 3 && expected.stop_token == probe[3],
+            "small generation did not stop after three tokens");
+    Branch large = take(runtime.fork(p, seeded(seed)), "large");
+    g_largest_allocation.store(0);
+    g_track_allocations.store(true);
+    const SampleResult got = sample(
+        runtime, large, sampling(1.0, max_tokens, 0, 1.0, stop), "large");
+    g_track_allocations.store(false);
+    require(g_largest_allocation.load() <= 64 * 1024,
+            "a generation that fed three tokens made an allocation of " +
+                std::to_string(g_largest_allocation.load()) + " bytes");
+    require(same_sample(got, expected) &&
+                same_view(view(runtime, large), view(runtime, small)),
+            "large max_tokens changed the generation");
+    // The branch continues normally afterwards.
+    const Tokens next = pattern(window + 2, 4);
+    require(same_bits(take(runtime.advance(large, next), "large next").logits,
+                      take(runtime.advance(small, next), "small next").logits),
+            "advance after a large max_tokens generation diverged");
+  }
+}
+
+// The byte budget charges a generation for the tokens it fed, not for its
+// max_tokens: a budget that fits the probe's state (exactly, in Shared mode)
+// admits the same generation allowed 2^31 tokens, and the live figures
+// match.
+void test_budget_charges_fed_tokens(StorageMode mode, std::size_t window) {
+  const auto setup = [&](std::uint64_t budget) {
+    Config config = make_config(mode, window, 2);
+    config.max_position = std::uint64_t{1} << 40;
+    config.max_live_state_bytes = budget;
+    return config;
+  };
+  std::uint64_t live_bytes = 0;
+  MemoryStats probe_stats;
+  SampleResult expected;
+  Tokens stop;
+  {
+    Runtime probe(setup(0));
+    const Snapshot p = snapshot_at(probe, pattern(3, 12));
+    Branch branch = take(probe.fork(p, seeded(5)), "probe");
+    const Tokens tokens = sample(probe, branch, sampling(1.0, 6), "probe").tokens;
+    stop = {tokens[3]};
+    discard(probe, branch);
+    Branch stopped = take(probe.fork(p, seeded(5)), "stopped");
+    expected = sample(probe, stopped, sampling(1.0, 6, 0, 1.0, stop), "stopped");
+    probe_stats = probe.memory_stats();
+    live_bytes = probe_stats.live_attention_bytes +
+                 probe_stats.live_recurrent_bytes + probe_stats.live_window_bytes;
+  }
+  require(!expected.tokens.empty(), "budget probe fed no token");
+  // EagerCopy's KEEP in snapshot_at briefly holds the root, the branch and
+  // its copy; the root's bytes cover that peak. Shared mode needs no slack.
+  const std::uint64_t root_bytes =
+      (4 + static_cast<std::uint64_t>(window)) * sizeof(std::int64_t);
+  Runtime runtime(
+      setup(live_bytes + (mode == StorageMode::EagerCopy ? root_bytes : 0)));
+  const Snapshot p = snapshot_at(runtime, pattern(3, 12));
+  Branch branch = take(runtime.fork(p, seeded(5)), "branch");
+  const SampleResult got = sample(
+      runtime, branch, sampling(1.0, 1U << 31, 0, 1.0, stop), "within budget");
+  require(same_sample(got, expected),
+          "generation within the exact budget differs from the probe");
+  require_same_live(probe_stats, runtime.memory_stats(), "exact budget");
 }
 
 // Busy in both directions between sample_and_advance and an asynchronous or
@@ -1399,6 +1524,9 @@ int main(int argc, char** argv) {
     for_modes_and_windows("stop, greedy and zero", test_stop_greedy_and_zero);
     for_modes_and_windows("failure atomicity", test_failure_atomicity);
     for_modes_and_windows("budget failure", test_budget_failure_mid_generation);
+    for_modes_and_windows("large max_tokens", test_large_max_tokens);
+    for_modes_and_windows("budget charges fed tokens",
+                          test_budget_charges_fed_tokens);
     test_busy();
     test_validation();
     window_cases = test_window_early_stop_grid();
