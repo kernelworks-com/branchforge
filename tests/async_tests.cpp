@@ -8,6 +8,7 @@
 // history was split into advance calls.
 
 #include "branchforge/branchforge.hpp"
+#include "test_support.hpp"
 
 #include <array>
 #include <atomic>
@@ -44,6 +45,11 @@ using branchforge::StateView;
 using branchforge::StorageMode;
 using branchforge::TestHooks;
 using branchforge::TokenId;
+using branchforge_test::require;
+using branchforge_test::require_error;
+using branchforge_test::same_bits;
+using branchforge_test::same_view;
+using branchforge_test::take;
 
 using Tokens = std::vector<TokenId>;
 
@@ -61,40 +67,6 @@ Config make_config(std::shared_ptr<TestHooks> hooks = {},
   return config;
 }
 
-void require(bool condition, const std::string& message) {
-  if (!condition) {
-    throw std::runtime_error(message);
-  }
-}
-
-template <typename T>
-T take(Result<T>&& result, const std::string& context) {
-  if (!result) {
-    throw std::runtime_error(context + ": " +
-                             branchforge::to_string(result.error().code) +
-                             ": " + result.error().message);
-  }
-  return std::move(result).value();
-}
-
-template <typename T>
-void require_error(const Result<T>& result,
-                   ErrorCode expected,
-                   const std::string& context) {
-  require(!result, context + ": operation unexpectedly succeeded");
-  require(result.error().code == expected,
-          context + ": expected " + branchforge::to_string(expected) +
-              ", got " + branchforge::to_string(result.error().code) + " (" +
-              result.error().message + ")");
-}
-
-bool same_view(const StateView& left, const StateView& right) {
-  return left.position == right.position &&
-         left.attention_tokens == right.attention_tokens &&
-         left.recurrent_state == right.recurrent_state &&
-         left.rng_state == right.rng_state;
-}
-
 void require_view(const Runtime& runtime,
                   const Branch& branch,
                   const StateView& expected,
@@ -102,13 +74,6 @@ void require_view(const Runtime& runtime,
   require(same_view(take(runtime.inspect(branch), context + ": inspect"),
                     expected),
           context + ": branch state differs from the expected state");
-}
-
-bool same_bits(const std::vector<float>& left, const std::vector<float>& right) {
-  return left.size() == right.size() &&
-         (left.empty() ||
-          std::memcmp(left.data(), right.data(), left.size() * sizeof(float)) ==
-              0);
 }
 
 void require_same_result(const AdvanceResult& actual,

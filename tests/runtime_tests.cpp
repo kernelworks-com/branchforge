@@ -1,4 +1,5 @@
 #include "branchforge/branchforge.hpp"
+#include "test_support.hpp"
 
 #include <array>
 #include <exception>
@@ -21,6 +22,8 @@ using branchforge::Runtime;
 using branchforge::Snapshot;
 using branchforge::TestHooks;
 using branchforge::TokenId;
+using branchforge_test::require;
+using branchforge_test::require_error;
 
 // Every semantic check below runs once per storage mode; observable behavior
 // must not depend on how state is stored.
@@ -32,26 +35,6 @@ Config base_config() {
   // Small pages make the short histories in these tests span several pages.
   config.attention_page_tokens = 2;
   return config;
-}
-
-void require(bool condition, const std::string& message) {
-  if (!condition) {
-    throw std::runtime_error(message);
-  }
-}
-
-template <typename T>
-void require(const branchforge::Result<T>& result, const std::string& message) {
-  require(result.has_value(), message);
-}
-
-template <typename T>
-void require_error(const branchforge::Result<T>& result,
-                   ErrorCode expected,
-                   const std::string& context) {
-  require(!result, context + ": operation unexpectedly succeeded");
-  require(result.error().code == expected,
-          context + ": got " + branchforge::to_string(result.error().code));
 }
 
 void require_view(const branchforge::Result<branchforge::StateView>& result,

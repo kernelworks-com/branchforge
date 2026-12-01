@@ -3,6 +3,7 @@
 // storage accounting is checked for sharing, copying, and reclamation.
 
 #include "branchforge/branchforge.hpp"
+#include "test_support.hpp"
 
 #include <algorithm>
 #include <array>
@@ -35,33 +36,12 @@ using branchforge::StateView;
 using branchforge::StorageMode;
 using branchforge::TestHooks;
 using branchforge::TokenId;
+using branchforge_test::require;
+using branchforge_test::require_error;
+using branchforge_test::same_view;
+using branchforge_test::take;
 
 using Tokens = std::vector<TokenId>;
-
-void require(bool condition, const std::string& message) {
-  if (!condition) {
-    throw std::runtime_error(message);
-  }
-}
-
-template <typename T>
-T take(Result<T> result, const std::string& context) {
-  if (!result) {
-    throw std::runtime_error(context + ": " +
-                             branchforge::to_string(result.error().code) +
-                             ": " + result.error().message);
-  }
-  return std::move(result).value();
-}
-
-template <typename T>
-void require_error(const Result<T>& result,
-                   ErrorCode expected,
-                   const std::string& context) {
-  require(!result, context + ": operation unexpectedly succeeded");
-  require(result.error().code == expected,
-          context + ": got " + branchforge::to_string(result.error().code));
-}
 
 Config make_config(StorageMode mode, std::size_t page_tokens) {
   Config config;
@@ -82,13 +62,6 @@ Tokens concat(const Tokens& left, const Tokens& right) {
   Tokens result = left;
   result.insert(result.end(), right.begin(), right.end());
   return result;
-}
-
-bool same_view(const StateView& left, const StateView& right) {
-  return left.position == right.position &&
-         left.attention_tokens == right.attention_tokens &&
-         left.recurrent_state == right.recurrent_state &&
-         left.rng_state == right.rng_state;
 }
 
 StateView view(const Runtime& runtime, const Branch& branch) {

@@ -10,6 +10,7 @@
 // behaviour. Run with --print to show the computed digests.
 
 #include "branchforge/branchforge.hpp"
+#include "test_support.hpp"
 
 #include <array>
 #include <cstdint>
@@ -41,34 +42,11 @@ using branchforge::StateView;
 using branchforge::StorageMode;
 using branchforge::TestHooks;
 using branchforge::TokenId;
+using branchforge_test::require;
+using branchforge_test::require_error;
+using branchforge_test::take;
 
 using Tokens = std::vector<TokenId>;
-
-void require(bool condition, const std::string& message) {
-  if (!condition) {
-    throw std::runtime_error(message);
-  }
-}
-
-template <typename T>
-T take(Result<T> result, const std::string& context) {
-  if (!result) {
-    throw std::runtime_error(context + ": " +
-                             branchforge::to_string(result.error().code) +
-                             ": " + result.error().message);
-  }
-  return std::move(result).value();
-}
-
-template <typename T>
-void require_error(const Result<T>& result,
-                   ErrorCode expected,
-                   const std::string& context) {
-  require(!result, context + ": operation unexpectedly succeeded");
-  require(result.error().code == expected,
-          context + ": expected " + branchforge::to_string(expected) +
-              ", got " + branchforge::to_string(result.error().code));
-}
 
 // 64-bit FNV-1a over the little-endian bytes of each value, so the digest
 // does not depend on the host byte order.
