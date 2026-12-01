@@ -1061,7 +1061,12 @@ class ReferenceStage {
     }
   }
 
-  // The window entry of position q < position() as staged by this advance.
+  // The window entry of position q, for position() - W <= q < position(), as
+  // staged by this advance. For q >= start the overlay entry was written
+  // when q was staged and not overwritten since: the next position that
+  // shares it is q + overlay.size(), which is either q + W (outside the
+  // window) or beyond start + capacity (never staged). This holds however
+  // many of the reserved tokens have been applied.
   [[nodiscard]] std::int64_t staged_entry(std::uint64_t q) const {
     const std::size_t slot = window_slot(q, window_.size);
     if (window_.fresh) {
@@ -1100,14 +1105,21 @@ class ReferenceStage {
     if (window_.size == 0 || applied_ == 0) {
       return;
     }
-    // The newest overlay.size() positions, each into its own slot. Indexing
-    // is in range by construction: q - start < applied_ and q mod W < W.
-    const std::size_t staged = window_.overlay.size();
+    // The newest min(applied_, W) staged positions, each into its own slot.
+    // The overlay holds min(capacity_, W) entries, so it can be larger than
+    // the number of tokens applied when the advance stopped early; only
+    // positions this advance staged are published. Each of them is still
+    // in the overlay: positions q and q + overlay.size() share an entry,
+    // and q + overlay.size() >= q + W or is beyond the applied tokens.
+    // Indexing is in range: start <= q < position_ and q mod W < W.
+    const std::size_t entries = window_.overlay.size();
+    const std::uint64_t publish =
+        std::min<std::uint64_t>(applied_, entries);
     std::vector<std::int64_t>& slots = published_.window->slots;
-    for (std::uint64_t q = position_ - staged; q < position_; ++q) {
+    for (std::uint64_t q = position_ - publish; q < position_; ++q) {
       slots[window_slot(q, window_.size)] =
           window_.overlay[static_cast<std::size_t>((q - window_.start) %
-                                                   staged)];
+                                                   entries)];
     }
   }
 
@@ -1540,7 +1552,20 @@ Result<AdvanceResult> detail::OperationRunner::execute(
     }
     // Reference model: stage the tokens one at a time, with the failure
     // injection and cancellation checks between tokens, then publish.
-    ReferenceStage stage(context, control.state, token_ids.size());
+    // With test hooks the stage reserves room for W + 1 more tokens than
+    // are applied, so every hooked advance also commits a stage that stopped
+    // short of its capacity, as a generation loop that meets a stop token
+    // does. The reservation must not change any output.
+    std::size_t capacity = token_ids.size();
+    if (hooks) {
+      const std::uint64_t slack =
+          static_cast<std::uint64_t>(context.config.window_tokens) + 1U;
+      if (slack <= std::numeric_limits<std::uint64_t>::max() -
+                       control.state.position - capacity) {
+        capacity += static_cast<std::size_t>(slack);
+      }
+    }
+    ReferenceStage stage(context, control.state, capacity);
     for (const TokenId token : token_ids) {
       stage.apply(token);
       if (hooks && hooks->fail_after_token_count(stage.applied())) {
