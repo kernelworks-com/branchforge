@@ -7,6 +7,12 @@ package accepts only requests for the same major and minor version.
 
 ## [Unreleased]
 
+### Added
+
+- `branchforge_golden_tests`, which pins the reference model's 0.3.0 states,
+  logits and memory statistics to fixed digests, and an `ubuntu-24.04-arm`
+  GCC 13 Release CI job.
+
 ## [0.3.0] - 2026-11-30
 
 ### Added

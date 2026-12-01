@@ -7,11 +7,12 @@ The workflow runs on pull requests, pushes to `main`, and manual dispatch.
 | Ubuntu 24.04 | GCC 13 | Release, warnings as errors |
 | Ubuntu 24.04 | Clang 18 | Debug, address and undefined-behavior sanitizers |
 | macOS 15 | Apple Clang | Release, warnings as errors |
+| Ubuntu 24.04 arm64 | GCC 13 | Release, warnings as errors |
 
-All jobs build the portable CPU implementation and run CTest. The two Release
+All jobs build the portable CPU implementation and run CTest. The three Release
 jobs also run `scripts/check_install.py`: it installs into a temporary prefix,
 builds and runs a separate CMake project against the installed
-`branchforge::branchforge` package, and runs the installed demo. The two
+`branchforge::branchforge` package, and runs the installed demo. The three
 Release jobs then build a second tree with `BRANCHFORGE_BACKEND_LLAMA_CPP=ON`
 and run CTest there, including `branchforge_llama_cpp_tests`; llama.cpp is
 fetched shallowly at the commit pinned in `cmake/BranchforgeLlamaCpp.cmake`.
@@ -36,7 +37,7 @@ planning or tool files, and creates a draft GitHub release with `SHA256SUMS`.
 Only that final job has write access. See [releasing](../docs/RELEASING.md).
 
 The workflow becomes active when pushed to a GitHub repository with Actions
-enabled. Configure branch protection to require the three test jobs before
+enabled. Configure branch protection to require the four test jobs before
 merging. That repository setting is separate from this workflow file.
 
 To reproduce a job locally with the appropriate compiler installed:

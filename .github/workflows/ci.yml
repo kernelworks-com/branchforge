@@ -33,6 +33,13 @@ jobs:
             mode: Release
             flags: -Wall -Wextra -Wpedantic -Werror
             llama: true
+          # GCC contracts floating-point expressions into FMA instructions by
+          # default, and arm64 has them; the golden tests must still match.
+          - os: ubuntu-24.04-arm
+            compiler: g++-13
+            mode: Release
+            flags: -Wall -Wextra -Wpedantic -Werror
+            llama: true
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
