@@ -320,12 +320,36 @@ const SampleCase kSampleCases[] = {
     {"top-p below 2^-32 keeps one token",
      {0x40000000, 0x40000000, 0x40000000, 0x40000000},
      0x3FF0000000000000ULL, 0, 0x3DE0000000000000ULL, {0, 0, 0, 0, 0, 0}},
+    // The next two top_p values make total * trunc(top_p * 2^32) have nonzero
+    // low 32 bits while floor(total * trunc(top_p * 2^32) / 2^32) equals a
+    // prefix sum exactly (2^40 for A, the first two weights for B). Rounding
+    // the threshold up keeps one more token than rounding it down would.
+    {"top-p ceil threshold A",
+     {0x40400000, 0xC0C00000, 0xC0400000, 0xC0000000},
+     0x3FF0000000000000ULL, 0, 0x3FEFB431A1200000ULL, {0, 0, 0, 0, 3, 0}},
+    {"top-p ceil threshold B",
+     {0x40000000, 0xC0C00000, 0xBF800000, 0xC0A00000},
+     0x3FF0000000000000ULL, 0, 0x3FEFF64725600000ULL, {0, 0, 0, 0, 3, 0}},
+    // top_p * 2^32 has a fraction of 0.75 here; truncating it, rather than
+    // rounding to nearest, keeps one token fewer.
+    {"top-p truncates p A",
+     {0x00000000, 0x00000000, 0x00000000},
+     0x3FF0000000000000ULL, 0, 0x3FE5555555580000ULL, {0, 0, 1, 1, 1, 1}},
+    {"top-p truncates p B",
+     {0x00000000, 0x00000000, 0x3F800000},
+     0x3FF0000000000000ULL, 0, 0x3FE937C656B80000ULL, {0, 0, 2, 2, 2, 2}},
     {"top-k 3 then top-p 0.5",
      {0x3F800000, 0x40800000, 0x40000000, 0x40800000, 0x40400000, 0x00000000},
      0x3FF0000000000000ULL, 3, 0x3FE0000000000000ULL, {1, 1, 3, 3, 3, 3}},
     {"top-k 4 then top-p 0.9, huge T",
      {0x3F800000, 0x40800000, 0x40000000, 0x40800000, 0x40400000, 0x00000000},
      0x412E848000000000ULL, 4, 0x3FECCCCCCCCCCCCDULL, {1, 1, 3, 3, 4, 3}},
+    // top-k first keeps ids 7 and 6 (half of the four kept weights); top-p
+    // over all eight first would keep four tokens before top-k.
+    {"top-k 4 then top-p 0.5, huge T",
+     {0x3F800000, 0x40000000, 0x40400000, 0x40800000, 0x40A00000, 0x40C00000,
+      0x40E00000, 0x41000000},
+     0x412E848000000000ULL, 4, 0x3FE0000000000000ULL, {6, 6, 7, 7, 7, 7}},
     {"selection boundary",
      {0x3F800000, 0x3F800000},
      0x3FF0000000000000ULL, 0, 0x3FF0000000000000ULL, {0, 0, 1, 1, 1, 1}},
