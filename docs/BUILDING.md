@@ -63,7 +63,7 @@ cmake --install build --prefix "$HOME/.local/branchforge"
 In your project's `CMakeLists.txt`:
 
 ```cmake
-find_package(branchforge 0.3 CONFIG REQUIRED)
+find_package(branchforge 0.4 CONFIG REQUIRED)
 add_executable(app main.cpp)
 target_link_libraries(app PRIVATE branchforge::branchforge)
 ```

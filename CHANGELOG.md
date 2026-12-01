@@ -7,6 +7,8 @@ package accepts only requests for the same major and minor version.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-01
+
 ### Added
 
 - `Runtime::sample_and_advance(branch, SamplingConfig)`: a synchronous
@@ -155,7 +157,8 @@ cancellation.
   runs it with `--quick` as a smoke test. Method, one recorded run and its
   limits are in `docs/BENCHMARKS.md`.
 
-[Unreleased]: https://github.com/kernelworks-com/branchforge/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/kernelworks-com/branchforge/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/kernelworks-com/branchforge/releases/tag/v0.4.0
 [0.3.0]: https://github.com/kernelworks-com/branchforge/releases/tag/v0.3.0
 [0.2.0]: https://github.com/kernelworks-com/branchforge/releases/tag/v0.2.0
 [0.1.0]: https://github.com/kernelworks-com/branchforge/releases/tag/v0.1.0
