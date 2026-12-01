@@ -111,14 +111,21 @@ struct Config {
   StorageMode storage_mode = StorageMode::Shared;
   // Attention history is stored in fixed-size pages of this many tokens.
   std::size_t attention_page_tokens = 16;
-  // Upper bound on live attention-page and recurrent-buffer bytes; 0 means
-  // unlimited. An operation that would exceed it fails with
+  // Upper bound on live attention-page, recurrent-buffer and window-buffer
+  // bytes; 0 means unlimited. An operation that would exceed it fails with
   // ResourceExhausted and leaves existing state unchanged.
   std::uint64_t max_live_state_bytes = 0;
   // Number of worker threads that run Runtime::advance_async operations. Must
   // be at least 1. The threads start on the first advance_async call, so a
   // runtime that only uses synchronous calls starts none.
   std::size_t async_worker_threads = 1;
+  // Length of the reference model's sliding-window component, in tokens; 0
+  // (the default) disables it and allocates nothing. With W > 0 every token
+  // at position p writes an entry into slot p mod W of a W-entry ring, and a
+  // convolution over the last min(p + 1, W) entries feeds the recurrent
+  // update and the logits. At most 1 << 20. A model backend rejects any
+  // non-zero value.
+  std::size_t window_tokens = 0;
 };
 
 // Deterministic controls used by the reference-runtime tests. They make
@@ -174,11 +181,18 @@ struct StateView {
   std::vector<TokenId> attention_tokens;
   std::vector<std::int64_t> recurrent_state;
   std::uint64_t rng_state = 0;
+  // Sliding-window entries, oldest to newest: min(position, window_tokens)
+  // values. Empty when the window is disabled or a model backend is in use.
+  std::vector<std::int64_t> window_state;
 };
 
 // Storage accounting for one runtime. Live figures count each physical page or
 // buffer once, however many snapshots and branches reference it. Page bytes
 // are the full page capacity. Handle and page-table metadata is not counted.
+// Window buffers (Config::window_tokens > 0) count toward
+// Config::max_live_state_bytes, shared_bytes, the copied-byte counters and
+// the allocation counters like recurrent buffers. The private staging copy of
+// an advance in progress is transient and not counted.
 struct MemoryStats {
   std::uint64_t live_attention_pages = 0;
   std::uint64_t live_attention_bytes = 0;
@@ -200,6 +214,9 @@ struct MemoryStats {
   // none of the fields above include it. Always 0 for the built-in reference
   // model; see docs/LLAMA_CPP.md for the llama.cpp backend.
   std::uint64_t engine_state_bytes = 0;
+  // Live sliding-window buffers and their bytes (window_tokens x 8 each).
+  std::uint64_t live_window_buffers = 0;
+  std::uint64_t live_window_bytes = 0;
 };
 
 struct AdvanceResult {
@@ -364,8 +381,8 @@ class Runtime {
 
   // fork creates a branch at the snapshot's boundary. In EagerCopy mode it
   // copies every component; in Shared mode it shares them and the branch's
-  // first mutation pays for copying the recurrent state and any shared
-  // partially filled attention page.
+  // first mutation pays for copying the recurrent state, the window buffer
+  // and any shared partially filled attention page.
   [[nodiscard]] Result<Branch> fork(const Snapshot& snapshot) const;
 
   // Consumes exactly the supplied token IDs. An empty sequence is legal and

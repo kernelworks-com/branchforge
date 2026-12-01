@@ -12,6 +12,16 @@ package accepts only requests for the same major and minor version.
 - `branchforge_golden_tests`, which pins the reference model's 0.3.0 states,
   logits and memory statistics to fixed digests, and an `ubuntu-24.04-arm`
   GCC 13 Release CI job.
+- A sliding-window component in the reference model, off by default:
+  `Config::window_tokens` (0 disables it; at most 1 << 20),
+  `StateView::window_state` (oldest to newest, `min(position, W)` entries)
+  and `MemoryStats::live_window_buffers` / `live_window_bytes`. The window
+  feeds the recurrent update and the logits. Shared mode shares it at fork
+  and copies all W x 8 bytes at the first token-applying advance; EagerCopy
+  copies it at fork and KEEP. Window bytes count toward
+  `max_live_state_bytes`, `shared_bytes` and the copied-byte counters. With
+  W = 0 every output and statistic is unchanged. A model backend runtime
+  rejects a non-zero `window_tokens` with `InvalidArgument`.
 
 ## [0.3.0] - 2026-11-30
 
