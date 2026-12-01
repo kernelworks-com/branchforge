@@ -1,6 +1,7 @@
 #include "branchforge/branchforge.hpp"
 
 #include "backend.hpp"
+#include "sampler.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -11,6 +12,8 @@
 #include <limits>
 #include <mutex>
 #include <new>
+#include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -226,6 +229,17 @@ struct Snapshot::State {
   std::shared_ptr<detail::BackendState> backend;
   // Null when Config::window_tokens is 0 and for a model backend.
   std::shared_ptr<detail::WindowBuffer> window;
+  // The sampling stream at this boundary; kept by the runtime for every
+  // backend.
+  SamplingStream sampling;
+  // Number of Split forks taken from this snapshot so far (the k of
+  // split_stream). Held only by snapshot states, never by a branch: it is
+  // reset when a branch state is built from a snapshot state, and KEEP gives
+  // every new snapshot a fresh counter. All root snapshots of a runtime share
+  // one counter, and copies of a Snapshot handle share their state and so
+  // their counter. It is not part of the boundary and never appears in a
+  // StateView.
+  std::shared_ptr<std::atomic<std::uint64_t>> split_forks;
 };
 
 namespace detail {
@@ -379,6 +393,31 @@ struct OperationRunner {
       const std::shared_ptr<RuntimeContext>& context,
       const Branch& branch,
       std::span<const TokenId> tokens);
+
+  // Checks that `branch` can run a generation with `config` and marks it
+  // Advancing; the same handle and Busy checks as begin(), then the
+  // configuration and position checks of Runtime::sample_and_advance. The
+  // caller must call finish() once the generation is over.
+  static Result<std::shared_ptr<Control>> begin_sample(
+      const std::shared_ptr<RuntimeContext>& context,
+      const Branch& branch,
+      const SamplingConfig& config);
+
+  // Handle, runtime, StaleHandle and Busy checks shared by begin() and
+  // begin_sample(); then `check(state)` with the branch mutex held, whose
+  // error (if any) is returned. On success the branch is marked Advancing.
+  template <typename Check>
+  static Result<std::shared_ptr<Control>> begin_checked(
+      const std::shared_ptr<RuntimeContext>& context,
+      const Branch& branch,
+      Check&& check);
+
+  // Runs a generation on a branch marked Advancing and publishes the fed
+  // tokens and the new sampling stream together on success; on failure the
+  // branch, including its stream, is unchanged.
+  static Result<SampleResult> execute_sample(RuntimeContext& context,
+                                             Control& control,
+                                             const SamplingConfig& config);
 
   // Applies `tokens` to a branch marked Advancing and publishes the new
   // boundary on success; on failure the branch state is unchanged.
@@ -550,12 +589,16 @@ struct RuntimeContext {
       : config(std::move(config_value)),
         ledger(config.max_live_state_bytes),
         backend(std::move(backend_value)),
+        root_split_forks(std::make_shared<std::atomic<std::uint64_t>>(0)),
         executor(config.async_worker_threads) {}
 
   Config config;
   detail::StorageLedger ledger;
   // Null for the built-in reference model.
   std::shared_ptr<detail::Backend> backend;
+  // Split-fork counter shared by every root snapshot of this runtime, so
+  // that two root_snapshot() handles do not hand out the same child streams.
+  std::shared_ptr<std::atomic<std::uint64_t>> root_split_forks;
   // Shut down by the owning Runtime before it releases the context.
   detail::AsyncExecutor executor;
   mutable std::mutex registry_mutex;
@@ -732,6 +775,7 @@ std::shared_ptr<Snapshot::State> make_root_state(RuntimeContext& context) {
   const std::vector<std::int64_t> zeros(context.config.recurrent_width, 0);
   state->recurrent = allocate_recurrent(context, zeros);
   state->rng_state = context.config.seed;
+  state->split_forks = context.root_split_forks;
   if (context.config.window_tokens != 0) {
     const std::vector<std::int64_t> empty_window(context.config.window_tokens,
                                                  0);
@@ -781,7 +825,8 @@ std::size_t filled_tokens(std::uint64_t remaining, std::size_t page_tokens) {
 }
 
 // Copies every component into storage owned only by the result and reports
-// the number of bytes copied.
+// the number of bytes copied. The sampling stream is copied too; the Split
+// fork counter is not (see Snapshot::State::split_forks).
 Snapshot::State deep_copy(RuntimeContext& context,
                           const Snapshot::State& source,
                           std::uint64_t& copied_bytes) {
@@ -789,6 +834,7 @@ Snapshot::State deep_copy(RuntimeContext& context,
   Snapshot::State copy;
   copy.position = source.position;
   copy.rng_state = source.rng_state;
+  copy.sampling = source.sampling;
   copy.pages.reserve(source.pages.size());
   std::uint64_t remaining = source.position;
   std::uint64_t bytes = 0;
@@ -829,6 +875,7 @@ StateView view_of(const Snapshot::State& state, const Config& config) {
   }
   view.recurrent_state = state.recurrent->values;
   view.rng_state = state.rng_state;
+  view.sampling = state.sampling;
   if (state.window) {
     const std::size_t window = config.window_tokens;
     const std::uint64_t n = std::min<std::uint64_t>(state.position, window);
@@ -1308,6 +1355,7 @@ Result<Snapshot> Runtime::root_snapshot() const {
       }
       auto state = std::make_shared<Snapshot::State>();
       state->backend = std::move(backend_state).value();
+      state->split_forks = context_->root_split_forks;
       return Snapshot(std::move(state), context_, id);
     }
     return Snapshot(make_root_state(*context_), context_, id);
@@ -1321,6 +1369,11 @@ Result<Snapshot> Runtime::root_snapshot() const {
 }
 
 Result<Branch> Runtime::fork(const Snapshot& snapshot) const {
+  return fork(snapshot, ForkOptions{});
+}
+
+Result<Branch> Runtime::fork(const Snapshot& snapshot,
+                             const ForkOptions& options) const {
   if (!context_) {
     return make_error(ErrorCode::InvalidHandle, "runtime is not initialized");
   }
@@ -1330,6 +1383,21 @@ Result<Branch> Runtime::fork(const Snapshot& snapshot) const {
   if (snapshot.context_.get() != context_.get()) {
     return make_error(ErrorCode::WrongRuntime,
                       "snapshot belongs to a different runtime");
+  }
+  if (options.stream != StreamMode::Split &&
+      options.stream != StreamMode::Clone &&
+      options.stream != StreamMode::Seed) {
+    return make_error(ErrorCode::InvalidArgument,
+                      "fork stream mode must be Split, Clone or Seed");
+  }
+  if (options.stream != StreamMode::Seed && options.seed != 0) {
+    return make_error(ErrorCode::InvalidArgument,
+                      "a fork seed is allowed only with StreamMode::Seed");
+  }
+  const Snapshot::State& source = *snapshot.state_;
+  if (options.stream == StreamMode::Split && !source.split_forks) {
+    return make_error(ErrorCode::InternalFailure,
+                      "snapshot state has no split fork counter");
   }
 
   std::uint64_t id = 0;
@@ -1354,12 +1422,19 @@ Result<Branch> Runtime::fork(const Snapshot& snapshot) const {
       if (!backend_state) {
         return backend_state.error();
       }
-      initial_state.position = snapshot.state_->position;
+      initial_state.position = source.position;
       initial_state.backend = std::move(backend_state).value();
     } else if (context_->config.storage_mode == StorageMode::EagerCopy) {
-      initial_state = deep_copy(*context_, *snapshot.state_, copied_bytes);
+      initial_state = deep_copy(*context_, source, copied_bytes);
     } else {
-      initial_state = *snapshot.state_;
+      initial_state = source;
+    }
+    // A branch never holds a fork counter (see Snapshot::State).
+    initial_state.split_forks.reset();
+    // Split replaces this below, once the fork can no longer fail.
+    initial_state.sampling = source.sampling;
+    if (options.stream == StreamMode::Seed) {
+      initial_state.sampling = SamplingStream{options.seed, 0, 0};
     }
   } catch (const detail::BudgetExhausted&) {
     return make_error(ErrorCode::ResourceExhausted,
@@ -1410,6 +1485,13 @@ Result<Branch> Runtime::fork(const Snapshot& snapshot) const {
   try {
     auto control = std::make_shared<Branch::Control>(
         context_, id, generation, std::move(initial_state));
+    // Nothing below can fail, so only successful forks take a split index.
+    // The branch is not visible to any other thread yet.
+    if (options.stream == StreamMode::Split) {
+      const std::uint64_t k =
+          source.split_forks->fetch_add(1, std::memory_order_relaxed);
+      control->state.sampling = detail::split_stream(source.sampling, k);
+    }
     context_->ledger.record_copy(detail::CopyKind::Fork, copied_bytes);
     return Branch(std::move(control), id, generation);
   } catch (const std::bad_alloc&) {
@@ -1438,10 +1520,12 @@ Error cancelled_error(const std::string& when) {
 
 }  // namespace
 
+template <typename Check>
 Result<std::shared_ptr<detail::OperationRunner::Control>>
-detail::OperationRunner::begin(const std::shared_ptr<RuntimeContext>& context,
-                               const Branch& branch,
-                               std::span<const TokenId> tokens) {
+detail::OperationRunner::begin_checked(
+    const std::shared_ptr<RuntimeContext>& context,
+    const Branch& branch,
+    Check&& check) {
   if (!context) {
     return make_error(ErrorCode::InvalidHandle, "runtime is not initialized");
   }
@@ -1476,23 +1560,90 @@ detail::OperationRunner::begin(const std::shared_ptr<RuntimeContext>& context,
   if (control->status != Control::Status::Ready) {
     return make_error(ErrorCode::StaleHandle, "branch is no longer mutable");
   }
-
-  if (tokens.size() >
-      static_cast<std::size_t>(context->config.max_position -
-                               std::min(context->config.max_position,
-                                        control->state.position))) {
-    return make_error(ErrorCode::PositionLimit,
-                      "token sequence exceeds the configured position limit");
-  }
-  for (const TokenId token : tokens) {
-    if (token >= context->config.vocabulary_size) {
-      return make_error(ErrorCode::InvalidToken,
-                        "token ID is outside the configured vocabulary");
-    }
+  std::optional<Error> rejected = check(control->state);
+  if (rejected) {
+    return std::move(*rejected);
   }
   // From here until finish() the branch state belongs to this advance.
   control->status = Control::Status::Advancing;
   return control;
+}
+
+namespace {
+
+// Room left before Config::max_position.
+std::uint64_t positions_left(const Config& config,
+                             const Snapshot::State& state) noexcept {
+  return config.max_position - std::min(config.max_position, state.position);
+}
+
+}  // namespace
+
+Result<std::shared_ptr<detail::OperationRunner::Control>>
+detail::OperationRunner::begin(const std::shared_ptr<RuntimeContext>& context,
+                               const Branch& branch,
+                               std::span<const TokenId> tokens) {
+  return begin_checked(
+      context, branch,
+      [&context, tokens](const Snapshot::State& state) -> std::optional<Error> {
+        const Config& config = context->config;
+        if (tokens.size() > positions_left(config, state)) {
+          return make_error(
+              ErrorCode::PositionLimit,
+              "token sequence exceeds the configured position limit");
+        }
+        for (const TokenId token : tokens) {
+          if (token >= config.vocabulary_size) {
+            return make_error(ErrorCode::InvalidToken,
+                              "token ID is outside the configured vocabulary");
+          }
+        }
+        return std::nullopt;
+      });
+}
+
+Result<std::shared_ptr<detail::OperationRunner::Control>>
+detail::OperationRunner::begin_sample(
+    const std::shared_ptr<RuntimeContext>& context,
+    const Branch& branch,
+    const SamplingConfig& sampling) {
+  return begin_checked(
+      context, branch,
+      [&context,
+       &sampling](const Snapshot::State& state) -> std::optional<Error> {
+        const Config& config = context->config;
+        switch (check_sampling_config(sampling, config.vocabulary_size)) {
+          case SamplingConfigError::None:
+            break;
+          case SamplingConfigError::Temperature:
+            return make_error(ErrorCode::InvalidArgument,
+                              "sampling temperature must be 0 or a finite "
+                              "positive value whose reciprocal is finite");
+          case SamplingConfigError::TopP:
+            return make_error(ErrorCode::InvalidArgument,
+                              "sampling top_p must be in (0, 1]");
+          case SamplingConfigError::Vocabulary:
+            return make_error(ErrorCode::InvalidArgument,
+                              "sampling supports at most 2^23 vocabulary "
+                              "entries");
+          case SamplingConfigError::StopToken:
+            return make_error(ErrorCode::InvalidToken,
+                              "stop token ID is outside the configured "
+                              "vocabulary");
+        }
+        if (sampling.max_tokens != 0 && context->backend &&
+            !context->backend->has_logits(*state.backend)) {
+          return make_error(ErrorCode::InvalidArgument,
+                            "the branch has no logits to sample from; "
+                            "advance it by at least one token first");
+        }
+        if (sampling.max_tokens > positions_left(config, state)) {
+          return make_error(ErrorCode::PositionLimit,
+                            "max_tokens exceeds the configured position "
+                            "limit");
+        }
+        return std::nullopt;
+      });
 }
 
 void detail::OperationRunner::finish(RuntimeContext& context,
@@ -1595,6 +1746,178 @@ Result<AdvanceResult> detail::OperationRunner::execute(
                       std::string("advance failed: ") + exception.what());
   } catch (...) {
     return make_error(ErrorCode::InternalFailure, "advance failed");
+  }
+}
+
+namespace {
+
+// The token choices of one generation. choose() is the TokenChooser of the
+// generation for both the reference model and a backend: it takes the next
+// draw of a private copy of the branch's stream, samples one token and
+// records the outcome. Nothing here is published unless the generation
+// commits.
+class Generation {
+ public:
+  enum class Failure { None, NonFiniteLogits, LogitCount, Allocation };
+
+  Generation(const SamplingConfig& config,
+             const SamplingStream& stream,
+             std::uint32_t vocabulary)
+      : config_(config), stream_(stream), vocabulary_(vocabulary) {}
+
+  // Never throws.
+  detail::TokenChoice choose(std::span<const float> logits) noexcept {
+    using Kind = detail::TokenChoice::Kind;
+    // Every choice uses exactly one draw, whatever its outcome.
+    const std::uint64_t r = detail::draw_value(stream_);
+    ++stream_.draws;
+    if (logits.size() != vocabulary_) {
+      failure_ = Failure::LogitCount;
+      return {Kind::Fail, 0};
+    }
+    TokenId token = 0;
+    try {
+      if (!detail::sample_token(logits, config_, r, token)) {
+        failure_ = Failure::NonFiniteLogits;
+        return {Kind::Fail, 0};
+      }
+      if (std::find(config_.stop_tokens.begin(), config_.stop_tokens.end(),
+                    token) != config_.stop_tokens.end()) {
+        stop_token_ = token;
+        return {Kind::Stop, token};
+      }
+      tokens_.push_back(token);
+    } catch (...) {
+      // sample_token and push_back throw only std::bad_alloc.
+      failure_ = Failure::Allocation;
+      return {Kind::Fail, 0};
+    }
+    return {Kind::Feed, token};
+  }
+
+  [[nodiscard]] Failure failure() const noexcept { return failure_; }
+  [[nodiscard]] const SamplingStream& stream() const noexcept {
+    return stream_;
+  }
+
+  // The error of a generation whose chooser returned Fail.
+  [[nodiscard]] Error error() const {
+    switch (failure_) {
+      case Failure::NonFiniteLogits:
+        return make_error(ErrorCode::InternalFailure,
+                          "logits contain NaN or +inf, or no finite value");
+      case Failure::LogitCount:
+        return make_error(ErrorCode::InternalFailure,
+                          "logits do not match the configured vocabulary");
+      case Failure::Allocation:
+        return make_error(ErrorCode::ResourceExhausted,
+                          "unable to allocate sampling buffers");
+      case Failure::None:
+        break;
+    }
+    return make_error(ErrorCode::InternalFailure, "sampling failed");
+  }
+
+  // The result at `position` with `logits`; moves the recorded tokens.
+  SampleResult result(std::uint64_t position, std::vector<float> logits) {
+    SampleResult out;
+    out.position = position;
+    out.tokens = std::move(tokens_);
+    out.stop_token = stop_token_;
+    out.logits = std::move(logits);
+    return out;
+  }
+
+ private:
+  const SamplingConfig& config_;
+  SamplingStream stream_;
+  std::uint32_t vocabulary_;
+  std::vector<TokenId> tokens_;
+  std::optional<TokenId> stop_token_;
+  Failure failure_ = Failure::None;
+};
+
+}  // namespace
+
+Result<SampleResult> detail::OperationRunner::execute_sample(
+    RuntimeContext& context,
+    Control& control,
+    const SamplingConfig& config) {
+  // Like execute(): every change is staged and published at once, so a
+  // failure at any point leaves the branch, including its sampling stream,
+  // at its prior boundary.
+  const auto& hooks = context.config.test_hooks;
+  const std::size_t max_tokens = config.max_tokens;
+  try {
+    if (hooks) {
+      hooks->wait_at_advance_gate();
+    }
+    Generation generation(config, control.state.sampling,
+                          context.config.vocabulary_size);
+    if (context.backend) {
+      AdvanceCheckpoint checkpoint;
+      if (hooks) {
+        checkpoint = [&hooks](std::size_t token_count) {
+          return hooks->fail_after_token_count(token_count)
+                     ? AdvanceCheck::InjectedFailure
+                     : AdvanceCheck::Continue;
+        };
+      }
+      const TokenChooser chooser =
+          [&generation](std::span<const float> logits) noexcept {
+            return generation.choose(logits);
+          };
+      auto advanced = context.backend->sample_and_advance(
+          *control.state.backend, max_tokens, chooser, checkpoint);
+      if (generation.failure() != Generation::Failure::None) {
+        // The backend has discarded its staged state.
+        return generation.error();
+      }
+      if (!advanced) {
+        return advanced.error();
+      }
+      SampleResult result = generation.result(
+          advanced.value().position, std::move(advanced.value().logits));
+      // The backend has published its state; publish the rest with it.
+      control.state.position = result.position;
+      control.state.sampling = generation.stream();
+      return result;
+    }
+    // Reference model: choose from the staged logits, feed the token, and
+    // run the same failure-injection check as advance after each token.
+    ReferenceStage stage(context, control.state, max_tokens);
+    std::vector<float> logits = stage.logits();
+    while (stage.applied() < max_tokens) {
+      const TokenChoice choice = generation.choose(logits);
+      if (choice.kind == TokenChoice::Kind::Fail) {
+        return generation.error();
+      }
+      if (choice.kind == TokenChoice::Kind::Stop) {
+        break;
+      }
+      stage.apply(choice.token);
+      if (hooks && hooks->fail_after_token_count(stage.applied())) {
+        throw std::bad_alloc();
+      }
+      logits = stage.logits();
+    }
+    SampleResult result = generation.result(stage.position(), std::move(logits));
+    // Nothing below can fail: the fed tokens and the draws they used are
+    // published together.
+    stage.commit();
+    control.state.sampling = generation.stream();
+    return result;
+  } catch (const BudgetExhausted&) {
+    return make_error(ErrorCode::ResourceExhausted,
+                      "memory budget exceeded by the advanced branch state");
+  } catch (const std::bad_alloc&) {
+    return make_error(ErrorCode::ResourceExhausted,
+                      "unable to allocate the advanced branch state");
+  } catch (const std::exception& exception) {
+    return make_error(ErrorCode::InternalFailure,
+                      std::string("sampling failed: ") + exception.what());
+  } catch (...) {
+    return make_error(ErrorCode::InternalFailure, "sampling failed");
   }
 }
 
@@ -1723,6 +2046,20 @@ Result<AdvanceResult> Runtime::advance(Branch& branch,
   const auto control = std::move(begun).value();
   auto result =
       detail::OperationRunner::execute(*context_, *control, token_ids, nullptr);
+  detail::OperationRunner::finish(*context_, *control);
+  return result;
+}
+
+Result<SampleResult> Runtime::sample_and_advance(
+    Branch& branch,
+    const SamplingConfig& config) const {
+  auto begun = detail::OperationRunner::begin_sample(context_, branch, config);
+  if (!begun) {
+    return begun.error();
+  }
+  const auto control = std::move(begun).value();
+  auto result =
+      detail::OperationRunner::execute_sample(*context_, *control, config);
   detail::OperationRunner::finish(*context_, *control);
   return result;
 }
@@ -1858,15 +2195,22 @@ Result<std::optional<Snapshot>> Runtime::discard_or_keep(
       // The snapshot takes every component at the branch's completed
       // boundary in one step. EagerCopy keeps the baseline's independent
       // copy; Shared transfers the branch's storage without copying.
-      std::shared_ptr<const Snapshot::State> immutable_state;
+      // The new snapshot's Split fork counter starts at zero. It is
+      // allocated before the branch state is moved, so that its failure
+      // leaves the branch intact.
+      auto split_forks = std::make_shared<std::atomic<std::uint64_t>>(0);
+      std::shared_ptr<Snapshot::State> new_state;
       std::uint64_t copied_bytes = 0;
       if (context_->config.storage_mode == StorageMode::EagerCopy) {
-        immutable_state = std::make_shared<const Snapshot::State>(
+        new_state = std::make_shared<Snapshot::State>(
             deep_copy(*context_, control->state, copied_bytes));
       } else {
-        immutable_state =
-            std::make_shared<const Snapshot::State>(std::move(control->state));
+        new_state =
+            std::make_shared<Snapshot::State>(std::move(control->state));
       }
+      new_state->split_forks = std::move(split_forks);
+      std::shared_ptr<const Snapshot::State> immutable_state =
+          std::move(new_state);
       context_->ledger.record_copy(detail::CopyKind::Keep, copied_bytes);
       kept = Snapshot(std::move(immutable_state),
                       std::shared_ptr<const RuntimeContext>(context_), snapshot_id);
@@ -1920,7 +2264,9 @@ Result<StateView> Runtime::inspect(const Snapshot& snapshot) const {
                       "snapshot belongs to a different runtime");
   }
   if (context_->backend) {
-    return context_->backend->view(*snapshot.state_->backend);
+    StateView view = context_->backend->view(*snapshot.state_->backend);
+    view.sampling = snapshot.state_->sampling;
+    return view;
   }
   return view_of(*snapshot.state_, context_->config);
 }
@@ -1956,7 +2302,9 @@ Result<StateView> Runtime::inspect(const Branch& branch) const {
     return make_error(ErrorCode::Busy, "branch is not at a readable boundary");
   }
   if (context_->backend) {
-    return context_->backend->view(*control->state.backend);
+    StateView view = context_->backend->view(*control->state.backend);
+    view.sampling = control->state.sampling;
+    return view;
   }
   return view_of(control->state, context_->config);
 }

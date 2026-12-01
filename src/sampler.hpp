@@ -22,23 +22,9 @@
 
 namespace branchforge::detail {
 
-// Position in a sampling stream. The root stream is (0, 0, 0).
-struct SamplingStream {
-  std::uint64_t seed = 0;
-  std::uint64_t stream_id = 0;
-  std::uint64_t draws = 0;
-};
-
-struct SamplingConfig {
-  // 0 (or -0) selects greedy decoding: the maximum logit, lowest id on ties.
-  double temperature = 1.0;
-  // 0 disables top-k.
-  std::uint32_t top_k = 0;
-  // In (0, 1]; 1 disables top-p.
-  double top_p = 1.0;
-  std::uint32_t max_tokens = 1;
-  std::vector<TokenId> stop_tokens;
-};
+// The stream and configuration types are the public ones.
+using branchforge::SamplingConfig;
+using branchforge::SamplingStream;
 
 // Largest vocabulary the kernel accepts (2^23).
 inline constexpr std::size_t kMaxSamplingVocabulary = std::size_t{1} << 23;

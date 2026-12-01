@@ -5,6 +5,7 @@
 
 #include "branchforge/branchforge.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -39,6 +40,23 @@ enum class AdvanceCheck {
 // unchanged. May block (test pause points).
 using AdvanceCheckpoint = std::function<AdvanceCheck(std::size_t token_count)>;
 
+// Decision of a TokenChooser for the logits at the staged boundary.
+//   Feed  apply `token` and continue;
+//   Stop  end the generation here and commit what was fed (the chosen token
+//         is not applied);
+//   Fail  abort: nothing is committed and the state is unchanged.
+struct TokenChoice {
+  enum class Kind { Feed, Stop, Fail };
+  Kind kind = Kind::Fail;
+  TokenId token = 0;
+};
+
+// Chooses the next token from the logits at the staged boundary of a
+// generation. Supplied by the runtime; it records the choices itself and
+// must not throw. A Feed token is always inside the vocabulary.
+using TokenChooser =
+    std::function<TokenChoice(std::span<const float> logits)>;
+
 class Backend {
  public:
   Backend() = default;
@@ -62,6 +80,38 @@ class Backend {
   virtual Result<AdvanceResult> advance(BackendState& state,
                                         std::span<const TokenId> tokens,
                                         const AdvanceCheckpoint& checkpoint) = 0;
+
+  // Whether `state` has logits a generation can sample from. A backend whose
+  // root state has no logits returns false for it. The default returns false
+  // for every state, so sample_and_advance rejects max_tokens >= 1.
+  [[nodiscard]] virtual bool has_logits(const BackendState& state) const {
+    (void)state;
+    return false;
+  }
+
+  // One staged generation of at most `max_tokens` tokens (already checked
+  // against the position limit): repeat { call `chooser` with the logits at
+  // the staged boundary; on Feed apply the token and call `checkpoint` (if
+  // not empty) with the number of tokens applied so far; on Stop end }, and
+  // stop after `max_tokens` fed tokens without calling the chooser again.
+  // `max_tokens` 0 calls nothing and returns the current logits. On success
+  // `state` is at the new boundary and the result holds the new position and
+  // its logits. On Fail, on a checkpoint result other than Continue, or on
+  // any other failure, `state` is unchanged and an error is returned; the
+  // runtime discards the chooser's records then. Same threading rules as
+  // advance. The default reports that sampling is not implemented.
+  virtual Result<AdvanceResult> sample_and_advance(
+      BackendState& state,
+      std::size_t max_tokens,
+      const TokenChooser& chooser,
+      const AdvanceCheckpoint& checkpoint) {
+    (void)state;
+    (void)max_tokens;
+    (void)chooser;
+    (void)checkpoint;
+    return Error{ErrorCode::InternalFailure,
+                 "sampling is not implemented for this backend"};
+  }
 
   [[nodiscard]] virtual StateView view(const BackendState& state) const = 0;
 

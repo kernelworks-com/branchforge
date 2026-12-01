@@ -42,6 +42,7 @@ using branchforge::TokenId;
 using branchforge_test::require;
 using branchforge_test::require_error;
 using branchforge_test::same_bits;
+using branchforge_test::same_model_view;
 using branchforge_test::same_view;
 using branchforge_test::take;
 
@@ -324,7 +325,7 @@ class Replay {
              const Tokens& history,
              const std::string& context) {
     const Expected& expected = replay(history);
-    require(same_view(state, expected.state),
+    require(same_model_view(state, expected.state),
             context + ": state differs from a replay of its history");
     require(same_bits(state_logits, expected.logits),
             context + ": logits differ from a replay of its history");
@@ -1455,7 +1456,7 @@ void require_model(const Runtime& runtime,
                    Branch& branch,
                    const ModelOracle& model,
                    const std::string& context) {
-  require(same_view(view(runtime, branch), model.view()),
+  require(same_model_view(view(runtime, branch), model.view()),
           context + ": branch state differs from the full-history model");
   require(same_bits(logits(runtime, branch), model.logits()),
           context + ": branch logits differ from the full-history model");
@@ -1465,7 +1466,7 @@ void require_model(const Runtime& runtime,
                    const Snapshot& snapshot,
                    const ModelOracle& model,
                    const std::string& context) {
-  require(same_view(view(runtime, snapshot), model.view()),
+  require(same_model_view(view(runtime, snapshot), model.view()),
           context + ": snapshot state differs from the full-history model");
   require(same_bits(logits(runtime, snapshot), model.logits()),
           context + ": snapshot logits differ from the full-history model");
@@ -1591,7 +1592,7 @@ void test_window_boundary_grid() {
           require(same_bits(result.logits, model_a.logits()),
                   context + ": advance a returned wrong logits");
           require_model(runtime, a, model_a, context + ": a");
-          require(same_view(view(runtime, b), snapshot_view),
+          require(same_model_view(view(runtime, b), snapshot_view),
                   context + ": sibling changed after advance a");
           snapshot_unchanged("advance a");
 
@@ -1601,7 +1602,7 @@ void test_window_boundary_grid() {
             require_error(runtime.advance(b, first_b),
                           ErrorCode::ResourceExhausted,
                           context + ": injected failure of b");
-            require(same_view(view(runtime, b), snapshot_view),
+            require(same_model_view(view(runtime, b), snapshot_view),
                     context + ": failed advance changed b");
             snapshot_unchanged("failed advance of b");
           }
@@ -1903,7 +1904,7 @@ void test_window_concurrent_siblings() {
             const Tokens more = pattern(1 + round % 3, writer + 1);
             take(runtime.advance(branch, more), "second advance");
             model.advance(more);
-            if (!same_view(view(runtime, branch), model.view())) {
+            if (!same_model_view(view(runtime, branch), model.view())) {
               ok = false;
             }
           }
@@ -1916,7 +1917,7 @@ void test_window_concurrent_siblings() {
       threads.emplace_back([&] {
         try {
           for (int round = 0; round < 400; ++round) {
-            if (!same_view(view(runtime, snapshot), expected)) {
+            if (!same_model_view(view(runtime, snapshot), expected)) {
               ok = false;
             }
           }
