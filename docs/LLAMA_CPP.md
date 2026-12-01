@@ -137,17 +137,19 @@ samplers.
   bit, and also k calls with `max_tokens` 1 and a fresh one-token-per-call
   replay; `branchforge_llama_cpp_tests` checks this with `memcmp` on the
   generated model. It is not guaranteed to equal one multi-token `advance` of
-  the same tokens, because llama.cpp's logits depend on how tokens are
-  grouped into calls (see the numerical contract).
+  the same tokens: on the generated model, feeding the same tokens in other
+  chunks changed the logits by about 1e-7 (see the numerical contract).
 - With `unified_cache = true` this equality is not promised, as for
   `advance`; the tests then compare only token histories and draw counts.
 - There is no asynchronous generation and no way to cancel one.
 
-The sampling kernel picks the same token for the same logits and stream on
-every platform tested (see [the reference](REFERENCE.md#how-a-token-is-chosen)),
-but llama.cpp's logits are not bit-identical across platforms. On
-this backend sampled tokens are therefore reproducible only with the same
-build, machine, thread count and call schedule.
+The sampling kernel picked the same token for the same logits and stream on
+the four CI configurations it is tested on (see
+[the reference](REFERENCE.md#how-a-token-is-chosen)). The project has not
+compared llama.cpp logits between platforms or builds and makes no promise
+that they match. On this backend sampled tokens are therefore only claimed
+reproducible for the same build, machine, thread count and call schedule,
+which is what the tests check, within one process.
 
 ## Sliding window
 

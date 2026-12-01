@@ -215,8 +215,9 @@ backend.
 
 ### How a token is chosen
 
-The selection is a fixed integer approximation of softmax sampling, so the
-same logits and the same random value give the same token on every platform.
+The selection is a fixed integer approximation of softmax sampling, designed
+so that the same logits and the same random value give the same token on any
+platform; the evidence is below.
 It is implemented in [`src/sampler.cpp`](../src/sampler.cpp):
 
 1. The random value of draw `i` of stream `(seed, stream_id)` is a
@@ -242,14 +243,16 @@ results assume the default floating-point environment (round to nearest, no
 flush-to-zero or denormals-are-zero mode); `src/sampler.cpp` refuses to
 compile with `-ffast-math`.
 
-Evidence for "every platform": the kernel's hard-coded constants and the
+Evidence: the kernel's hard-coded constants and the
 sampler's golden stream IDs and token sequences on the reference model pass
 on four CI jobs: Ubuntu 24.04 GCC 13 x86-64 Release, Ubuntu 24.04 Clang 18
 Debug with address and undefined-behavior sanitizers, macOS 15 arm64 Apple
 Clang Release, and Ubuntu 24.04 arm64 GCC 13 Release. Other compilers and
-platforms have not been tried. This covers the token choice only: a model
-backend's logits can differ between platforms (llama.cpp's do), and then so
-do the sampled tokens.
+platforms have not been tried. This covers the token choice only. The
+project has not compared llama.cpp logits between platforms or builds and
+makes no promise that they match, so on that backend sampled tokens are only
+claimed reproducible for the same build, machine, thread count and call
+schedule.
 
 Top-p sorts the remaining candidates (all tokens with a nonzero weight when
 top-k is off); it is not optimised. Measured costs per sampled token are in

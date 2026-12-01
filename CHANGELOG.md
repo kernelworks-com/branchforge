@@ -17,8 +17,8 @@ package accepts only requests for the same major and minor version.
   reported, not fed. The result equals the loop of one-token `advance` calls
   with the same choices, so it does not depend on how a generation is split
   into calls, and the call is all or nothing. Token selection is an integer
-  approximation of softmax sampling that gives the same token for the same
-  logits on every platform. Works on the reference model and the llama.cpp
+  approximation of softmax sampling that gave the same tokens for the same
+  logits on the four CI configurations it is tested on. Works on the reference model and the llama.cpp
   backend; on llama.cpp a generation copies the branch's sequence once and
   decodes one token per call, a branch at position 0 has no logits
   (`InvalidArgument` for `max_tokens` >= 1), and results equal the one-token
