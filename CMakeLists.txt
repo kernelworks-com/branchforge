@@ -8,6 +8,7 @@ find_package(Threads REQUIRED)
 
 add_library(branchforge STATIC
   src/branchforge.cpp
+  src/sampler.cpp
 )
 
 target_compile_features(branchforge PUBLIC cxx_std_20)
@@ -44,6 +45,11 @@ if(BUILD_TESTING)
   add_executable(branchforge_golden_tests tests/golden_tests.cpp)
   target_link_libraries(branchforge_golden_tests PRIVATE branchforge Threads::Threads)
   add_test(NAME branchforge_golden_tests COMMAND branchforge_golden_tests)
+
+  add_executable(branchforge_sampler_kernel_tests tests/sampler_kernel_tests.cpp)
+  target_link_libraries(branchforge_sampler_kernel_tests PRIVATE branchforge)
+  target_include_directories(branchforge_sampler_kernel_tests PRIVATE src)
+  add_test(NAME branchforge_sampler_kernel_tests COMMAND branchforge_sampler_kernel_tests)
 endif()
 
 install(TARGETS branchforge

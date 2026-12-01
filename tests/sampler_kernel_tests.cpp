@@ -1,0 +1,667 @@
+// Golden tests of the internal sampling kernel (src/sampler.hpp).
+//
+// Every expected value below is a hard-coded constant. They were produced
+// once, outside this test, by an independent implementation of the kernel
+// rules using exact integer arithmetic, and must hold unchanged on every
+// compiler, architecture and optimisation level. A mismatch means the kernel
+// or the platform's floating-point behaviour changed; it is never fixed by
+// regenerating constants for one platform.
+//
+// Test inputs are built from integers and bit patterns only, so no
+// floating-point arithmetic in this file can be contracted or reassociated
+// differently between builds.
+
+#include "sampler.hpp"
+
+#include <array>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <iostream>
+#include <iterator>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace {
+
+using branchforge::TokenId;
+using branchforge::detail::block64;
+using branchforge::detail::check_sampling_config;
+using branchforge::detail::draw_value;
+using branchforge::detail::exp2_table_entry;
+using branchforge::detail::philox4x32_10;
+using branchforge::detail::sample_token;
+using branchforge::detail::SamplingConfig;
+using branchforge::detail::SamplingConfigError;
+using branchforge::detail::SamplingStream;
+using branchforge::detail::split_stream;
+using branchforge::detail::valid_sampling_config;
+using branchforge::detail::weight_q40;
+
+int failures = 0;
+
+void check(bool condition, const std::string& what) {
+  if (!condition) {
+    ++failures;
+    std::cerr << "FAILED: " << what << '\n';
+  }
+}
+
+std::string hex(std::uint64_t value) {
+  static const char digits[] = "0123456789ABCDEF";
+  std::string text = "0x";
+  for (int shift = 60; shift >= 0; shift -= 4) {
+    text += digits[(value >> shift) & 0xF];
+  }
+  return text;
+}
+
+float f32(std::uint32_t bits) { return std::bit_cast<float>(bits); }
+double f64(std::uint64_t bits) { return std::bit_cast<double>(bits); }
+
+// Bit pattern of a small integer as a float (exact conversion).
+std::uint32_t int_bits(int value) {
+  return std::bit_cast<std::uint32_t>(static_cast<float>(value));
+}
+
+std::vector<float> logits_from(const std::vector<std::uint32_t>& bits) {
+  std::vector<float> logits;
+  logits.reserve(bits.size());
+  for (const std::uint32_t b : bits) {
+    logits.push_back(f32(b));
+  }
+  return logits;
+}
+
+SamplingConfig config_of(std::uint64_t temperature_bits,
+                         std::uint32_t top_k,
+                         std::uint64_t top_p_bits) {
+  SamplingConfig config;
+  config.temperature = f64(temperature_bits);
+  config.top_k = top_k;
+  config.top_p = f64(top_p_bits);
+  return config;
+}
+
+struct Fnv {
+  std::uint64_t hash = 1469598103934665603ULL;
+  void mix(std::uint64_t value) {
+    for (int i = 0; i < 8; ++i) {
+      hash ^= (value >> (8 * i)) & 0xFF;
+      hash *= 1099511628211ULL;
+    }
+  }
+};
+
+// Float bit patterns.
+constexpr std::uint32_t kPosZero = 0x00000000U;
+constexpr std::uint32_t kNegZero = 0x80000000U;
+constexpr std::uint32_t kNegInf = 0xFF800000U;
+constexpr std::uint32_t kPosInf = 0x7F800000U;
+constexpr std::uint32_t kQuietNan = 0x7FC00000U;
+constexpr std::uint32_t kSignallingNan = 0x7F800001U;
+constexpr std::uint32_t kNegativeNan = 0xFFC00000U;
+
+// Double bit patterns.
+constexpr std::uint64_t kT0 = 0x0000000000000000ULL;          // 0
+constexpr std::uint64_t kTNegZero = 0x8000000000000000ULL;    // -0
+constexpr std::uint64_t kT1 = 0x3FF0000000000000ULL;          // 1
+constexpr std::uint64_t kT1em6 = 0x3EB0C6F7A0B5ED8DULL;       // 1e-6
+constexpr std::uint64_t kT07 = 0x3FE6666666666666ULL;         // 0.7
+constexpr std::uint64_t kT1e6 = 0x412E848000000000ULL;        // 1e6
+constexpr std::uint64_t kT1em300 = 0x01A56E1FC2F8F359ULL;     // 1e-300
+constexpr std::uint64_t kT5em309 = 0x0003986B3C0CF469ULL;     // 5e-309
+// Smallest T for which 1.4426950408889634 / T is finite, and its predecessor.
+constexpr std::uint64_t kTMinValid = 0x0005C551D94AE0C0ULL;
+constexpr std::uint64_t kTMaxInvalid = 0x0005C551D94AE0BFULL;
+constexpr std::uint64_t kTDblMin = 0x0010000000000000ULL;
+constexpr std::uint64_t kTDblMax = 0x7FEFFFFFFFFFFFFFULL;
+constexpr std::uint64_t kNegOne = 0xBFF0000000000000ULL;
+constexpr std::uint64_t kDoubleNan = 0x7FF8000000000000ULL;
+constexpr std::uint64_t kDoubleInf = 0x7FF0000000000000ULL;
+constexpr std::uint64_t kDoubleNegInf = 0xFFF0000000000000ULL;
+constexpr std::uint64_t kP1 = 0x3FF0000000000000ULL;     // 1
+constexpr std::uint64_t kP09 = 0x3FECCCCCCCCCCCCDULL;    // 0.9
+constexpr std::uint64_t kP05 = 0x3FE0000000000000ULL;    // 0.5
+constexpr std::uint64_t kPTiny = 0x3DE0000000000000ULL;  // 2^-33
+
+// G1: Random123 known-answer vectors for Philox4x32-10, and block64.
+void test_philox_known_answers() {
+  struct Vector {
+    std::array<std::uint32_t, 4> counter;
+    std::array<std::uint32_t, 2> key;
+    std::array<std::uint32_t, 4> expected;
+  };
+  const Vector vectors[] = {
+      {{0, 0, 0, 0}, {0, 0}, {0x6627E8D5U, 0xE169C58DU, 0xBC57AC4CU, 0x9B00DBD8U}},
+      {{0xFFFFFFFFU, 0xFFFFFFFFU, 0xFFFFFFFFU, 0xFFFFFFFFU},
+       {0xFFFFFFFFU, 0xFFFFFFFFU},
+       {0x408F276DU, 0x41C83B0EU, 0xA20BC7C6U, 0x6D5451FDU}},
+      {{0x243F6A88U, 0x85A308D3U, 0x13198A2EU, 0x03707344U},
+       {0xA4093822U, 0x299F31D0U},
+       {0xD16CFE09U, 0x94FDCCEBU, 0x5001E420U, 0x24126EA1U}},
+  };
+  for (const Vector& vector : vectors) {
+    check(philox4x32_10(vector.counter, vector.key) == vector.expected,
+          "Philox4x32-10 known-answer vector");
+  }
+
+  struct Block {
+    std::uint64_t seed, stream;
+    std::uint32_t domain;
+    std::uint64_t index, expected;
+  };
+  const Block blocks[] = {
+      {0, 0, 0, 0, 0xE169C58D6627E8D5ULL},
+      {0, 0, 0, 1, 0x5CB200DBF8E4CCA4ULL},
+      {0, 0, 1, 0, 0x3D9F282ED0A3F906ULL},
+      {0, 0, 2, 0, 0x51408772A2B20CCFULL},
+      {42, 7, 0, 3, 0x7E42D578945BCADAULL},
+      {~0ULL, ~0ULL, 3, (1ULL << 62) - 1, 0x41C83B0E408F276DULL},
+  };
+  for (const Block& b : blocks) {
+    const std::uint64_t got = block64(b.seed, b.stream, b.domain, b.index);
+    check(got == b.expected, "block64 golden " + hex(got));
+  }
+  check(draw_value(SamplingStream{42, 7, 3}) == 0x7E42D578945BCADAULL,
+        "draw_value uses domain 0 at index draws");
+}
+
+// G2: every table entry (as one digest) and spot weights.
+void test_tables_and_weights() {
+  Fnv digest;
+  for (std::size_t table = 0; table < 4; ++table) {
+    check(exp2_table_entry(table, 0) == (std::uint64_t{1} << 62),
+          "table entry 0 is 1.0 in Q62");
+    for (std::size_t index = 0; index < 1024; ++index) {
+      const std::uint64_t entry = exp2_table_entry(table, index);
+      digest.mix(entry);
+      if (index != 0) {
+        check(entry < exp2_table_entry(table, index - 1),
+              "table entries strictly decrease");
+      }
+    }
+  }
+  check(digest.hash == 0x28737F92D2F65F5BULL,
+        "exp2 table digest " + hex(digest.hash));
+
+  struct Spot {
+    std::uint64_t y_bits, weight;
+  };
+  const Spot spots[] = {
+      {0x0000000000000000ULL, 0x0000010000000000ULL},  // 0
+      {0x8000000000000000ULL, 0x0000010000000000ULL},  // -0
+      {0x0000000000000001ULL, 0x0000010000000000ULL},  // smallest subnormal
+      {0x3FF0000000000000ULL, 0x0000008000000000ULL},  // 1
+      {0x3FE0000000000000ULL, 0x000000B504F333F9ULL},  // 0.5
+      {0x3D70000000000000ULL, 0x000000FFFFFFFFFFULL},  // 2^-40
+      {0x4043FFFFFFFFFFFFULL, 0x0000000000000001ULL},  // just below 40
+      {0x4044000000000000ULL, 0x0000000000000000ULL},  // 40
+      {0x4043800000000000ULL, 0x0000000000000002ULL},  // 39
+      {0x7FF0000000000000ULL, 0x0000000000000000ULL},  // +inf
+      {0x3FF71547652B82FEULL, 0x0000005E2D58D8B3ULL},  // log2(e)
+      {0x401CDA993E7663BEULL, 0x00000001B993FE00ULL},  // 5 log2(e)
+      {0x40091EB851EB851FULL, 0x0000001D0A659C92ULL},  // 3.14
+  };
+  for (const Spot& spot : spots) {
+    const std::uint64_t got = weight_q40(f64(spot.y_bits));
+    check(got == spot.weight,
+          "weight_q40(" + hex(spot.y_bits) + ") = " + hex(got));
+  }
+}
+
+// G3: expected token ids for fixed inputs and six random values each.
+const std::uint64_t kRandomValues[6] = {
+    0, 0x4000000000000000ULL, 0x8000000000000000ULL, 0xC000000000000000ULL,
+    0xFFFFFFFFFFFFFFFFULL, 0x9E3779B97F4A7C15ULL};
+
+struct SampleCase {
+  const char* name;
+  std::vector<std::uint32_t> logits;
+  std::uint64_t temperature;
+  std::uint32_t top_k;
+  std::uint64_t top_p;
+  TokenId expected[6];
+};
+
+const SampleCase kSampleCases[] = {
+    {"greedy ties pick the lowest id",
+     {0x00000000, 0x40400000, 0x00000000, 0x40400000},
+     0x0000000000000000ULL, 0, 0x3FF0000000000000ULL, {1, 1, 1, 1, 1, 1}},
+    {"T=1 ties",
+     {0x00000000, 0x40400000, 0x00000000, 0x40400000},
+     0x3FF0000000000000ULL, 0, 0x3FF0000000000000ULL, {0, 1, 2, 3, 3, 3}},
+    {"signed zeros greedy",
+     {0x80000000, 0x00000000, 0x80000000},
+     0x0000000000000000ULL, 0, 0x3FF0000000000000ULL, {0, 0, 0, 0, 0, 0}},
+    {"signed zeros sample",
+     {0x80000000, 0x00000000, 0x80000000},
+     0x3FF0000000000000ULL, 0, 0x3FF0000000000000ULL, {0, 0, 1, 2, 2, 1}},
+    {"negative-zero temperature is greedy",
+     {0x3F800000, 0x41100000, 0x41100000, 0x40400000},
+     0x8000000000000000ULL, 0, 0x3FF0000000000000ULL, {1, 1, 1, 1, 1, 1}},
+    {"greedy ignores top-k and top-p",
+     {0x3F800000, 0x41100000, 0x41100000, 0x40400000},
+     0x0000000000000000ULL, 2, 0x3DE0000000000000ULL, {1, 1, 1, 1, 1, 1}},
+    {"subnormals greedy",
+     {0x00000001, 0x00000002, 0x80000001, 0x007FFFFF},
+     0x0000000000000000ULL, 0, 0x3FF0000000000000ULL, {3, 3, 3, 3, 3, 3}},
+    {"subnormals T=1e-6 are uniform",
+     {0x00000001, 0x00000002, 0x80000001, 0x007FFFFF},
+     0x3EB0C6F7A0B5ED8DULL, 0, 0x3FF0000000000000ULL, {0, 1, 2, 3, 3, 2}},
+    {"subnormals T=DBL_MIN keep the max",
+     {0x00000001, 0x00000002, 0x80000001, 0x007FFFFF},
+     0x0010000000000000ULL, 0, 0x3FF0000000000000ULL, {3, 3, 3, 3, 3, 3}},
+    {"subnormals at the smallest accepted T",
+     {0x00000001, 0x00000002, 0x80000001, 0x00000002},
+     0x0005C551D94AE0C0ULL, 0, 0x3FF0000000000000ULL, {1, 1, 3, 3, 3, 3}},
+    {"-inf entries have weight zero",
+     {0xFF800000, 0x3F800000, 0xFF800000, 0x3F800000},
+     0x3FF0000000000000ULL, 0, 0x3FF0000000000000ULL, {1, 1, 3, 3, 3, 3}},
+    {"-inf with huge T",
+     {0xFF800000, 0xC2C80000, 0xFF800000, 0x42C80000},
+     0x412E848000000000ULL, 0, 0x3FF0000000000000ULL, {1, 1, 3, 3, 3, 3}},
+    {"huge range T=1e6",
+     {0x7F7FFFFF, 0xFF7FFFFF, 0x00000000, 0x7F7FFFFF},
+     0x412E848000000000ULL, 0, 0x3FF0000000000000ULL, {0, 0, 3, 3, 3, 3}},
+    {"huge range T=DBL_MAX is uniform",
+     {0x7F7FFFFF, 0xFF7FFFFF, 0x00000000, 0x7F7FFFFF},
+     0x7FEFFFFFFFFFFFFFULL, 0, 0x3FF0000000000000ULL, {0, 1, 2, 3, 3, 2}},
+    {"ramp T=1e-6",
+     {0x3F800000, 0x40000000, 0x40400000, 0x40800000, 0x40A00000, 0x40C00000,
+      0x40E00000, 0x41000000},
+     0x3EB0C6F7A0B5ED8DULL, 0, 0x3FF0000000000000ULL, {7, 7, 7, 7, 7, 7}},
+    {"ramp T=0.7",
+     {0x3F800000, 0x40000000, 0x40400000, 0x40800000, 0x40A00000, 0x40C00000,
+      0x40E00000, 0x41000000},
+     0x3FE6666666666666ULL, 0, 0x3FF0000000000000ULL, {0, 7, 7, 7, 7, 7}},
+    {"ramp T=1",
+     {0x3F800000, 0x40000000, 0x40400000, 0x40800000, 0x40A00000, 0x40C00000,
+      0x40E00000, 0x41000000},
+     0x3FF0000000000000ULL, 0, 0x3FF0000000000000ULL, {0, 6, 7, 7, 7, 7}},
+    {"ramp T=1e6",
+     {0x3F800000, 0x40000000, 0x40400000, 0x40800000, 0x40A00000, 0x40C00000,
+      0x40E00000, 0x41000000},
+     0x412E848000000000ULL, 0, 0x3FF0000000000000ULL, {0, 2, 4, 6, 7, 4}},
+    {"fine steps T=1",
+     {0x3F800000, 0x3F800001, 0x3F800002, 0x3F000000, 0x3E800000},
+     0x3FF0000000000000ULL, 0, 0x3FF0000000000000ULL, {0, 1, 2, 3, 4, 2}},
+    {"top-k 1 with ties",
+     {0x40A00000, 0x40A00000, 0x40800000, 0x40800000, 0x40800000, 0x40400000},
+     0x3FF0000000000000ULL, 1, 0x3FF0000000000000ULL, {0, 0, 0, 0, 0, 0}},
+    {"top-k 2 with ties",
+     {0x40A00000, 0x40A00000, 0x40800000, 0x40800000, 0x40800000, 0x40400000},
+     0x3FF0000000000000ULL, 2, 0x3FF0000000000000ULL, {0, 0, 1, 1, 1, 1}},
+    {"top-k 3 cuts a tie",
+     {0x40800000, 0x40400000, 0x40800000, 0x40A00000, 0x40800000, 0x40400000},
+     0x3FF0000000000000ULL, 3, 0x3FF0000000000000ULL, {0, 2, 3, 3, 3, 3}},
+    {"top-k 3 cuts a tie, huge T",
+     {0x40800000, 0x40400000, 0x40800000, 0x40A00000, 0x40800000, 0x40400000},
+     0x412E848000000000ULL, 3, 0x3FF0000000000000ULL, {0, 0, 2, 3, 3, 2}},
+    {"top-k larger than finite count",
+     {0xFF800000, 0x40000000, 0xFF800000, 0x3F800000},
+     0x3FF0000000000000ULL, 3, 0x3FF0000000000000ULL, {1, 1, 1, 3, 3, 1}},
+    {"top-p exact half of four ties",
+     {0x40000000, 0x40000000, 0x40000000, 0x40000000},
+     0x3FF0000000000000ULL, 0, 0x3FE0000000000000ULL, {0, 0, 1, 1, 1, 1}},
+    {"top-p 0.9 of four ties",
+     {0x40000000, 0x40000000, 0x40000000, 0x40000000},
+     0x3FF0000000000000ULL, 0, 0x3FECCCCCCCCCCCCDULL, {0, 1, 2, 3, 3, 2}},
+    {"top-p 0.9 ramp",
+     {0x3F800000, 0x40000000, 0x40400000, 0x40800000, 0x40A00000, 0x40C00000,
+      0x40E00000, 0x41000000},
+     0x3FF0000000000000ULL, 0, 0x3FECCCCCCCCCCCCDULL, {5, 6, 7, 7, 7, 7}},
+    {"top-p 0.5 ramp T=1e6",
+     {0x41000000, 0x40E00000, 0x40C00000, 0x40A00000, 0x40800000, 0x40400000,
+      0x40000000, 0x3F800000},
+     0x412E848000000000ULL, 0, 0x3FE0000000000000ULL, {0, 0, 1, 2, 3, 2}},
+    {"top-p below 2^-32 keeps one token",
+     {0x40000000, 0x40000000, 0x40000000, 0x40000000},
+     0x3FF0000000000000ULL, 0, 0x3DE0000000000000ULL, {0, 0, 0, 0, 0, 0}},
+    {"top-k 3 then top-p 0.5",
+     {0x3F800000, 0x40800000, 0x40000000, 0x40800000, 0x40400000, 0x00000000},
+     0x3FF0000000000000ULL, 3, 0x3FE0000000000000ULL, {1, 1, 3, 3, 3, 3}},
+    {"top-k 4 then top-p 0.9, huge T",
+     {0x3F800000, 0x40800000, 0x40000000, 0x40800000, 0x40400000, 0x00000000},
+     0x412E848000000000ULL, 4, 0x3FECCCCCCCCCCCCDULL, {1, 1, 3, 3, 4, 3}},
+    {"selection boundary",
+     {0x3F800000, 0x3F800000},
+     0x3FF0000000000000ULL, 0, 0x3FF0000000000000ULL, {0, 0, 1, 1, 1, 1}},
+    {"tiny valid T splits a tie",
+     {0x3F800000, 0x40400000, 0x40400000, 0xC0000000},
+     0x01A56E1FC2F8F359ULL, 0, 0x3FF0000000000000ULL, {1, 1, 2, 2, 2, 2}},
+    {"single token",
+     {0xC0E00000},
+     0x3FE6666666666666ULL, 5, 0x3FE0000000000000ULL, {0, 0, 0, 0, 0, 0}},
+};
+
+void test_sample_table() {
+  for (const SampleCase& c : kSampleCases) {
+    const std::vector<float> logits = logits_from(c.logits);
+    const SamplingConfig config = config_of(c.temperature, c.top_k, c.top_p);
+    check(valid_sampling_config(config, logits.size()),
+          std::string(c.name) + ": config valid");
+    for (std::size_t i = 0; i < 6; ++i) {
+      TokenId token = 9999;
+      const bool ok = sample_token(logits, config, kRandomValues[i], token);
+      check(ok && token == c.expected[i],
+            std::string(c.name) + ": r#" + std::to_string(i) + " gave " +
+                (ok ? std::to_string(token) : std::string("rejection")) +
+                ", expected " + std::to_string(c.expected[i]));
+    }
+  }
+}
+
+void test_rejections() {
+  struct Rejection {
+    const char* name;
+    std::vector<std::uint32_t> logits;
+    std::uint64_t temperature;
+    std::uint64_t top_p;
+  };
+  const Rejection rejections[] = {
+      {"quiet NaN", {int_bits(0), kQuietNan}, kT1, kP1},
+      {"signalling NaN", {int_bits(0), kSignallingNan}, kT1, kP1},
+      {"negative NaN under greedy", {kNegativeNan, int_bits(0)}, kT0, kP1},
+      {"+inf", {int_bits(0), kPosInf}, kT1, kP1},
+      {"+inf under greedy", {kPosInf, int_bits(0)}, kT0, kP1},
+      {"all -inf", {kNegInf, kNegInf}, kT1, kP1},
+      {"all -inf under greedy", {kNegInf}, kT0, kP1},
+      {"empty", {}, kT1, kP1},
+      // Finding 1: a positive T this small used to collapse every weight to
+      // zero and silently return the lowest-id maximum.
+      {"tiny T", {int_bits(1), int_bits(3), int_bits(3), int_bits(-2)}, kT5em309,
+       kP1},
+      {"largest rejected T",
+       {int_bits(1), int_bits(3), int_bits(3), int_bits(-2)}, kTMaxInvalid, kP1},
+      {"negative T", {int_bits(1), int_bits(2)}, kNegOne, kP1},
+      {"top-p zero", {int_bits(1), int_bits(2)}, kT1, 0},
+  };
+  for (const Rejection& r : rejections) {
+    const std::vector<float> logits = logits_from(r.logits);
+    const SamplingConfig config = config_of(r.temperature, 0, r.top_p);
+    for (const std::uint64_t value : kRandomValues) {
+      TokenId token = 777;
+      const bool ok = sample_token(logits, config, value, token);
+      check(!ok && token == 777, std::string(r.name) + ": rejected, out unchanged");
+    }
+  }
+  // The finding 1 case: rejected by validation, while a slightly larger T
+  // still splits the tie between ids 1 and 2.
+  SamplingConfig tiny = config_of(kT5em309, 0, kP1);
+  check(check_sampling_config(tiny, 4) == SamplingConfigError::Temperature,
+        "T=5e-309 is rejected by validation");
+}
+
+void test_config_rules() {
+  struct Rule {
+    std::uint64_t temperature;
+    std::uint64_t top_p;
+    std::size_t vocabulary;
+    std::vector<TokenId> stop_tokens;
+    SamplingConfigError expected;
+  };
+  using E = SamplingConfigError;
+  const Rule rules[] = {
+      {kT1, kP1, 4, {}, E::None},
+      {kTNegZero, kP1, 4, {}, E::None},
+      {kTMinValid, kP1, 4, {}, E::None},
+      {kTMaxInvalid, kP1, 4, {}, E::Temperature},
+      {kT5em309, kP1, 4, {}, E::Temperature},
+      {0x0000000000000001ULL, kP1, 4, {}, E::Temperature},
+      {kNegOne, kP1, 4, {}, E::Temperature},
+      {0x8000000000000001ULL, kP1, 4, {}, E::Temperature},
+      {kDoubleInf, kP1, 4, {}, E::Temperature},
+      {kDoubleNegInf, kP1, 4, {}, E::Temperature},
+      {kDoubleNan, kP1, 4, {}, E::Temperature},
+      {kTDblMax, kP1, 4, {}, E::None},
+      {kTDblMin, kP1, 4, {}, E::None},
+      {kT1, 0, 4, {}, E::TopP},
+      {kT1, 0x8000000000000000ULL, 4, {}, E::TopP},
+      {kT1, 0x3FF0000000000001ULL, 4, {}, E::TopP},
+      {kT1, kDoubleNan, 4, {}, E::TopP},
+      {kT1, kDoubleInf, 4, {}, E::TopP},
+      {kT1, 0x0000000000000001ULL, 4, {}, E::None},
+      {kT1, kP1, std::size_t{1} << 23, {}, E::None},
+      {kT1, kP1, (std::size_t{1} << 23) + 1, {}, E::Vocabulary},
+      {kT1, kP1, 4, {3}, E::None},
+      {kT1, kP1, 4, {0, 4}, E::StopToken},
+      // Checking order: temperature, top_p, vocabulary, stop tokens.
+      {kNegOne, 0, (std::size_t{1} << 23) + 1, {9}, E::Temperature},
+      {kT1, 0, (std::size_t{1} << 23) + 1, {9}, E::TopP},
+      {kT1, kP1, (std::size_t{1} << 23) + 1, {9}, E::Vocabulary},
+  };
+  for (std::size_t i = 0; i < std::size(rules); ++i) {
+    const Rule& rule = rules[i];
+    SamplingConfig config = config_of(rule.temperature, 0, rule.top_p);
+    config.stop_tokens = rule.stop_tokens;
+    const SamplingConfigError got = check_sampling_config(config, rule.vocabulary);
+    check(got == rule.expected,
+          "config rule #" + std::to_string(i) + " gave " +
+              std::to_string(static_cast<int>(got)));
+    check(valid_sampling_config(config, rule.vocabulary) ==
+              (rule.expected == E::None),
+          "valid_sampling_config agrees with rule #" + std::to_string(i));
+  }
+}
+
+void test_vocabulary_limit() {
+  const std::size_t limit = std::size_t{1} << 23;
+  std::vector<float> logits(limit, f32(kNegInf));
+  logits.front() = f32(kPosZero);
+  logits.back() = f32(kNegZero);
+  TokenId token = 0;
+  check(sample_token(logits, config_of(kT1, 0, kP1), ~0ULL, token) &&
+            token == limit - 1,
+        "largest token id is reachable at the vocabulary limit");
+  check(sample_token(logits, config_of(kT1, 0, kP1), 0, token) && token == 0,
+        "first token at the vocabulary limit");
+  check(sample_token(logits, config_of(kT0, 0, kP1), ~0ULL, token) && token == 0,
+        "greedy tie at the vocabulary limit picks the lowest id");
+  check(sample_token(logits, config_of(kT1, 1, kP1), ~0ULL, token) && token == 0,
+        "top-k 1 tie at the vocabulary limit picks the lowest id");
+  logits.push_back(f32(kPosZero));
+  token = 5;
+  check(!sample_token(logits, config_of(kT1, 0, kP1), 0, token) && token == 5,
+        "vocabulary above 2^23 is rejected");
+}
+
+// A wide sweep: 4000 generated cases (random bit patterns, subnormals, signed
+// zeros, -inf, ties, occasional NaN/+inf, every temperature class including
+// invalid ones, top-k and top-p), reduced to one digest.
+struct Lcg {
+  std::uint64_t state;
+  std::uint64_t next() {
+    state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+    return state;
+  }
+};
+
+void test_generated_digest() {
+  const std::uint64_t temperatures[] = {
+      kT0, kTNegZero, kT1em6, kT07, kT1, kT1,
+      0x3FF4CCCCCCCCCCCDULL,  // 1.3
+      0x401C000000000000ULL,  // 7
+      kT1e6, kT1em300, kTMinValid, kTMaxInvalid, kTDblMax, kNegOne, kDoubleNan,
+      kTDblMin};
+  const std::uint64_t top_ps[] = {
+      kP1, kP1, kP1, kP09, kP05, kPTiny,
+      0x3FB999999999999AULL,  // 0.1
+      0x3FEFFFFFFFFFFFFFULL,  // largest double below 1
+      0,                      // invalid
+      0x3FF0000000000001ULL,  // invalid
+  };
+  Lcg rng{2026};
+  Fnv digest;
+  int accepted = 0;
+  std::vector<std::uint32_t> bits;
+  for (int c = 0; c < 4000; ++c) {
+    const std::size_t vocabulary = 1 + rng.next() % 48;
+    bits.clear();
+    for (std::size_t i = 0; i < vocabulary; ++i) {
+      const std::uint64_t r = rng.next();
+      std::uint32_t b = 0;
+      switch (r >> 61) {
+        case 0:
+          b = int_bits(static_cast<int>((r >> 8) % 41) - 20);
+          break;
+        case 1:  // subnormal or zero, either sign
+          b = static_cast<std::uint32_t>((r & 0x7FFFFF) | (((r >> 32) & 1) << 31));
+          break;
+        case 2:
+          b = static_cast<std::uint32_t>(((r >> 8) & 1) << 31);
+          break;
+        case 3:
+          b = kNegInf;
+          break;
+        case 4:  // any finite bit pattern
+          b = static_cast<std::uint32_t>(r);
+          if ((b & 0x7F800000U) == 0x7F800000U) {
+            b &= ~0x00800000U;
+          }
+          break;
+        case 5:  // magnitudes in [2^-7, 2^8)
+          b = static_cast<std::uint32_t>((((r >> 40) & 1) << 31) |
+                                         ((120 + (r >> 8) % 15) << 23) |
+                                         ((r >> 20) & 0x7FFFFF));
+          break;
+        case 6:  // tie with an earlier logit
+          b = bits.empty() ? kPosZero : bits[(r >> 8) % bits.size()];
+          break;
+        default:
+          if ((r >> 8) % 16 == 0) {
+            b = ((r >> 12) & 1) != 0 ? kQuietNan : kPosInf;
+          } else {
+            b = int_bits(static_cast<int>((r >> 8) % 7));
+          }
+          break;
+      }
+      bits.push_back(b);
+    }
+    const std::uint64_t temperature =
+        temperatures[rng.next() % std::size(temperatures)];
+    const std::uint32_t top_k =
+        rng.next() % 4 == 0 ? static_cast<std::uint32_t>(rng.next() % 10) : 0;
+    const std::uint64_t top_p = top_ps[rng.next() % std::size(top_ps)];
+    const std::uint64_t r = rng.next();
+    const std::vector<float> logits = logits_from(bits);
+    TokenId token = 0;
+    if (sample_token(logits, config_of(temperature, top_k, top_p), r, token)) {
+      ++accepted;
+      digest.mix(token);
+    } else {
+      digest.mix(~0ULL);
+    }
+  }
+  check(accepted == 2546, "generated cases accepted: " + std::to_string(accepted));
+  check(digest.hash == 0x1E7E5BB9AE484B67ULL,
+        "generated case digest " + hex(digest.hash));
+}
+
+void test_split_stream() {
+  struct Golden {
+    SamplingStream parent;
+    std::uint64_t k;
+    std::uint64_t child;
+  };
+  const Golden goldens[] = {
+      {{0, 0, 0}, 0, 0x8982A0976ABF51C0ULL},
+      {{0, 0, 0}, 1, 0xE2999DBD91BA4EB8ULL},
+      {{0, 0, 1}, 0, 0xCD1B0A28820C3B5BULL},
+      {{7, 0x0123456789ABCDEFULL, 5}, 3, 0xC810AD6B02CD89A8ULL},
+      {{~0ULL, ~0ULL, (1ULL << 62) - 1}, ~0ULL, 0xE601E44DA6EBACE4ULL},
+  };
+  for (const Golden& g : goldens) {
+    const SamplingStream child = split_stream(g.parent, g.k);
+    check(child.seed == g.parent.seed && child.stream_id == g.child &&
+              child.draws == 0,
+          "split_stream golden " + hex(child.stream_id));
+    const SamplingStream again = split_stream(g.parent, g.k);
+    check(again.seed == child.seed && again.stream_id == child.stream_id &&
+              again.draws == child.draws,
+          "split_stream is reproducible");
+  }
+
+  // Children of one parent with different k all differ from each other and
+  // from the parent.
+  const SamplingStream parent{11, 22, 33};
+  std::set<std::uint64_t> ids{parent.stream_id};
+  for (std::uint64_t k = 0; k < 4096; ++k) {
+    ids.insert(split_stream(parent, k).stream_id);
+  }
+  check(ids.size() == 4097, "4096 split children are distinct");
+
+  // Finding 4: fork child 0 of S1, then sample three tokens from S1 and keep
+  // it as S2 (KEEP restarts the fork index at 0). S2's child 0 must not reuse
+  // the stream of S1's child 0.
+  const SamplingStream s1 = split_stream(SamplingStream{}, 0);
+  const SamplingStream s2{s1.seed, s1.stream_id, 3};
+  const SamplingStream from_s1 = split_stream(s1, 0);
+  const SamplingStream from_s2 = split_stream(s2, 0);
+  check(from_s1.stream_id != from_s2.stream_id,
+        "the parent's draw count changes the child stream");
+  check(draw_value(from_s1) != draw_value(from_s2),
+        "children forked at different draws get different values");
+
+  // The seed is carried, and different seeds give different children.
+  check(split_stream(SamplingStream{1, 0, 0}, 0).stream_id !=
+            split_stream(SamplingStream{2, 0, 0}, 0).stream_id,
+        "the seed enters the derivation");
+}
+
+// Sampled frequencies over a fixed stream track softmax. Expected counts are
+// round(N * softmax) for logits {0, 1, 2, 3, -1} at T = 1, and the tolerance
+// is six standard deviations; the stream is fixed, so the outcome never
+// varies between runs.
+void test_frequencies_track_softmax() {
+  const std::vector<float> logits =
+      logits_from({int_bits(0), int_bits(1), int_bits(2), int_bits(3), int_bits(-1)});
+  const SamplingConfig config = config_of(kT1, 0, kP1);
+  const long expected[5] = {3168, 8613, 23412, 63641, 1166};
+  const long tolerance[5] = {333, 533, 804, 913, 204};
+  long counts[5] = {};
+  SamplingStream stream{42, 7, 0};
+  for (int i = 0; i < 100000; ++i) {
+    TokenId token = 0;
+    if (!sample_token(logits, config, draw_value(stream), token) || token >= 5) {
+      check(false, "statistics: sampling failed");
+      return;
+    }
+    ++counts[token];
+    ++stream.draws;
+  }
+  for (int t = 0; t < 5; ++t) {
+    const long deviation =
+        counts[t] > expected[t] ? counts[t] - expected[t] : expected[t] - counts[t];
+    check(deviation <= tolerance[t],
+          "token " + std::to_string(t) + " sampled " + std::to_string(counts[t]) +
+              " times, softmax expects " + std::to_string(expected[t]));
+  }
+}
+
+}  // namespace
+
+int main() {
+  try {
+    test_philox_known_answers();
+    test_tables_and_weights();
+    test_sample_table();
+    test_rejections();
+    test_config_rules();
+    test_vocabulary_limit();
+    test_generated_digest();
+    test_split_stream();
+    test_frequencies_track_softmax();
+  } catch (const std::exception& exception) {
+    std::cerr << "branchforge_sampler_kernel_tests: " << exception.what() << '\n';
+    return 1;
+  }
+  if (failures != 0) {
+    std::cerr << "branchforge_sampler_kernel_tests: " << failures << " failures\n";
+    return 1;
+  }
+  std::cout << "branchforge_sampler_kernel_tests: all kernel checks passed\n";
+  return 0;
+}
