@@ -79,6 +79,8 @@ struct Digests {
   Digest views;
   Digest logits;
   Digest stats;
+  // Sliding-window outputs: window_state and the window storage figures.
+  Digest window;
 };
 
 void add_view(Digests& digests, const StateView& view) {
@@ -93,6 +95,10 @@ void add_view(Digests& digests, const StateView& view) {
     d.add(static_cast<std::uint64_t>(value));
   }
   d.add(view.rng_state);
+  digests.window.add(view.window_state.size());
+  for (const std::int64_t value : view.window_state) {
+    digests.window.add(static_cast<std::uint64_t>(value));
+  }
 }
 
 void add_result(Digests& digests, const AdvanceResult& result) {
@@ -117,6 +123,8 @@ void add_stats(Digests& digests, const MemoryStats& stats) {
   d.add(stats.allocations);
   d.add(stats.frees);
   d.add(stats.engine_state_bytes);
+  digests.window.add(stats.live_window_buffers);
+  digests.window.add(stats.live_window_bytes);
 }
 
 // Token IDs built from integers only.
@@ -171,6 +179,9 @@ struct Script {
   Digests digests;
 };
 
+// Config::window_tokens for run_script; 0 for the 0.3.0 pins.
+std::size_t script_window_tokens = 0;
+
 Digests run_script(StorageMode mode, std::size_t page_tokens) {
   auto hooks = std::make_shared<TestHooks>();
   Config config;
@@ -179,6 +190,7 @@ Digests run_script(StorageMode mode, std::size_t page_tokens) {
   if (page_tokens != 0) {
     config.attention_page_tokens = page_tokens;
   }
+  config.window_tokens = script_window_tokens;
   Script s(config);
 
   Snapshot root = take(s.runtime.root_snapshot(), "root snapshot");
@@ -272,6 +284,32 @@ constexpr std::array<Expected, 4> kExpected{{
      0xc6f3d0979d9dafc0ULL, 0x36441f32f61296b0ULL},
 }};
 
+// The same script with a sliding window. W = 3 with four-token pages makes
+// window wraps and page boundaries interleave. The W = 0 rows pin the window
+// digest of the 0.3.0 script: an empty window_state everywhere and no window
+// storage. Views, logits and stats of the W = 0 rows equal the 0.3.0 pins.
+struct WindowExpected {
+  const char* name;
+  StorageMode mode;
+  std::size_t page_tokens;
+  std::size_t window_tokens;
+  std::uint64_t views;
+  std::uint64_t logits;
+  std::uint64_t stats;
+  std::uint64_t window;
+};
+
+constexpr std::array<WindowExpected, 4> kWindowExpected{{
+    {"shared/default/w0", StorageMode::Shared, 0, 0, 0x2cd4dc35634e1e0bULL,
+     0xc6f3d0979d9dafc0ULL, 0xe78dd8f85ebe03f3ULL, 0x1bb112837a4c48e5ULL},
+    {"eager/default/w0", StorageMode::EagerCopy, 0, 0, 0x2cd4dc35634e1e0bULL,
+     0xc6f3d0979d9dafc0ULL, 0x7f76225b50e5cedcULL, 0x1bb112837a4c48e5ULL},
+    {"shared/page4/w3", StorageMode::Shared, 4, 3, 0xeb0caede4752db2aULL,
+     0x2ef585724907a1ceULL, 0xcb38d3ae14fc872dULL, 0xaa6bfa2a73433daaULL},
+    {"eager/page4/w3", StorageMode::EagerCopy, 4, 3, 0xeb0caede4752db2aULL,
+     0x2ef585724907a1ceULL, 0x02309b4a0a92592bULL, 0xe0889786589a5305ULL},
+}};
+
 std::string hex(std::uint64_t value) {
   char buffer[32];
   std::snprintf(buffer, sizeof(buffer), "0x%016llxULL",
@@ -307,6 +345,38 @@ int main(int argc, char** argv) {
       check("logits", logits, expected.logits);
       check("stats", stats, expected.stats);
     } catch (const std::exception& exception) {
+      std::cerr << "FAIL " << expected.name << ": " << exception.what()
+                << '\n';
+      ++failures;
+    }
+  }
+  for (const WindowExpected& expected : kWindowExpected) {
+    try {
+      script_window_tokens = expected.window_tokens;
+      const Digests actual = run_script(expected.mode, expected.page_tokens);
+      script_window_tokens = 0;
+      const std::uint64_t got[4] = {actual.views.value(), actual.logits.value(),
+                                    actual.stats.value(),
+                                    actual.window.value()};
+      const std::uint64_t want[4] = {expected.views, expected.logits,
+                                     expected.stats, expected.window};
+      const char* what[4] = {"views", "logits", "stats", "window"};
+      if (print) {
+        std::cout << expected.name << ": " << hex(got[0]) << ", "
+                  << hex(got[1]) << ", " << hex(got[2]) << ", "
+                  << hex(got[3]) << '\n';
+        continue;
+      }
+      for (int index = 0; index < 4; ++index) {
+        if (got[index] != want[index]) {
+          std::cerr << "FAIL " << expected.name << " " << what[index]
+                    << ": got " << hex(got[index]) << ", expected "
+                    << hex(want[index]) << '\n';
+          ++failures;
+        }
+      }
+    } catch (const std::exception& exception) {
+      script_window_tokens = 0;
       std::cerr << "FAIL " << expected.name << ": " << exception.what()
                 << '\n';
       ++failures;

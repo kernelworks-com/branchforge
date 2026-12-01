@@ -51,7 +51,8 @@ inline bool same_view(const branchforge::StateView& left,
   return left.position == right.position &&
          left.attention_tokens == right.attention_tokens &&
          left.recurrent_state == right.recurrent_state &&
-         left.rng_state == right.rng_state;
+         left.rng_state == right.rng_state &&
+         left.window_state == right.window_state;
 }
 
 // Bit-for-bit equality of two logit vectors; two empty vectors are equal.

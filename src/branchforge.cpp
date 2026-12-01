@@ -26,6 +26,9 @@ namespace {
 
 constexpr std::uint64_t kMixConstant = 0x9e3779b97f4a7c15ULL;
 constexpr std::uint64_t kRecurrentModulus = 1'000'000'007ULL;
+constexpr std::uint64_t kPositionMix = 0x517cc1b727220a95ULL;
+constexpr std::uint64_t kWindowMix = 0xd6e8feb86659fd93ULL;
+constexpr std::size_t kMaxWindowTokens = std::size_t{1} << 20U;
 
 std::uint64_t splitmix64(std::uint64_t value) noexcept {
   value += kMixConstant;
@@ -50,7 +53,7 @@ class BudgetExhausted : public std::exception {
   }
 };
 
-enum class BlockKind { AttentionPage, RecurrentBuffer };
+enum class BlockKind { AttentionPage, RecurrentBuffer, WindowBuffer };
 enum class CopyKind { Fork, Keep, Mutation };
 
 class StorageLedger;
@@ -83,19 +86,27 @@ class StorageLedger {
 
   void acquire(const StorageBlock* block, BlockKind kind, std::uint64_t bytes) {
     std::lock_guard lock(mutex_);
-    const std::uint64_t live =
-        totals_.live_attention_bytes + totals_.live_recurrent_bytes;
+    const std::uint64_t live = totals_.live_attention_bytes +
+                               totals_.live_recurrent_bytes +
+                               totals_.live_window_bytes;
     if (budget_ != 0 && (bytes > budget_ || live > budget_ - bytes)) {
       throw BudgetExhausted();
     }
     live_.insert(block);
     ++totals_.allocations;
-    if (kind == BlockKind::AttentionPage) {
-      ++totals_.live_attention_pages;
-      totals_.live_attention_bytes += bytes;
-    } else {
-      ++totals_.live_recurrent_buffers;
-      totals_.live_recurrent_bytes += bytes;
+    switch (kind) {
+      case BlockKind::AttentionPage:
+        ++totals_.live_attention_pages;
+        totals_.live_attention_bytes += bytes;
+        break;
+      case BlockKind::RecurrentBuffer:
+        ++totals_.live_recurrent_buffers;
+        totals_.live_recurrent_bytes += bytes;
+        break;
+      case BlockKind::WindowBuffer:
+        ++totals_.live_window_buffers;
+        totals_.live_window_bytes += bytes;
+        break;
     }
   }
 
@@ -107,12 +118,19 @@ class StorageLedger {
       return;
     }
     ++totals_.frees;
-    if (kind == BlockKind::AttentionPage) {
-      --totals_.live_attention_pages;
-      totals_.live_attention_bytes -= bytes;
-    } else {
-      --totals_.live_recurrent_buffers;
-      totals_.live_recurrent_bytes -= bytes;
+    switch (kind) {
+      case BlockKind::AttentionPage:
+        --totals_.live_attention_pages;
+        totals_.live_attention_bytes -= bytes;
+        break;
+      case BlockKind::RecurrentBuffer:
+        --totals_.live_recurrent_buffers;
+        totals_.live_recurrent_bytes -= bytes;
+        break;
+      case BlockKind::WindowBuffer:
+        --totals_.live_window_buffers;
+        totals_.live_window_bytes -= bytes;
+        break;
     }
   }
 
@@ -179,6 +197,21 @@ struct RecurrentBuffer final : StorageBlock {
   std::vector<std::int64_t> values;
 };
 
+// The sliding-window ring of W entries. The entry of position p lives in slot
+// p mod W; no head index is stored, so the owner's position is the only
+// source of truth for which slots hold the newest min(position, W) entries.
+// A ring is written only while it is private to one advance: either a fresh
+// copy made by that advance, or, at its commit, a ring referenced only by the
+// advancing branch.
+struct WindowBuffer final : StorageBlock {
+  WindowBuffer(StorageLedger& ledger, std::span<const std::int64_t> initial)
+      : StorageBlock(ledger, BlockKind::WindowBuffer,
+                     static_cast<std::uint64_t>(initial.size()) *
+                         sizeof(std::int64_t)),
+        slots(initial.begin(), initial.end()) {}
+  std::vector<std::int64_t> slots;
+};
+
 }  // namespace detail
 
 // All components of one consistent token boundary. For the reference model
@@ -191,6 +224,8 @@ struct Snapshot::State {
   std::shared_ptr<detail::RecurrentBuffer> recurrent;
   std::uint64_t rng_state = 0;
   std::shared_ptr<detail::BackendState> backend;
+  // Null when Config::window_tokens is 0 and for a model backend.
+  std::shared_ptr<detail::WindowBuffer> window;
 };
 
 namespace detail {
@@ -666,6 +701,12 @@ bool valid_config(const Config& config, std::string* reason) {
     }
     return false;
   }
+  if (config.window_tokens > kMaxWindowTokens) {
+    if (reason != nullptr) {
+      *reason = "window_tokens must be at most 1048576";
+    }
+    return false;
+  }
   return true;
 }
 
@@ -680,12 +721,58 @@ std::shared_ptr<detail::RecurrentBuffer> allocate_recurrent(
   return std::make_shared<detail::RecurrentBuffer>(context.ledger, initial);
 }
 
+std::shared_ptr<detail::WindowBuffer> allocate_window(
+    RuntimeContext& context,
+    std::span<const std::int64_t> initial) {
+  return std::make_shared<detail::WindowBuffer>(context.ledger, initial);
+}
+
 std::shared_ptr<Snapshot::State> make_root_state(RuntimeContext& context) {
   auto state = std::make_shared<Snapshot::State>();
   const std::vector<std::int64_t> zeros(context.config.recurrent_width, 0);
   state->recurrent = allocate_recurrent(context, zeros);
   state->rng_state = context.config.seed;
+  if (context.config.window_tokens != 0) {
+    const std::vector<std::int64_t> empty_window(context.config.window_tokens,
+                                                 0);
+    state->window = allocate_window(context, empty_window);
+  }
   return state;
+}
+
+// Ring slot of the window entry at `position`.
+std::size_t window_slot(std::uint64_t position, std::size_t window) noexcept {
+  return static_cast<std::size_t>(position % window);
+}
+
+// Window entry of `token` applied at `position`, where `recurrent0` is the
+// first recurrent value before the token. Because it depends on recurrent
+// state, the window cannot be rebuilt from the token history alone.
+std::int64_t window_entry(TokenId token,
+                          std::uint64_t position,
+                          std::int64_t recurrent0) noexcept {
+  return static_cast<std::int64_t>(
+      splitmix64(((static_cast<std::uint64_t>(token) + 1ULL) * kMixConstant) ^
+                 (position * kPositionMix) ^
+                 static_cast<std::uint64_t>(recurrent0)) %
+      kRecurrentModulus);
+}
+
+// Convolution over the newest min(count, window) entries before position
+// `count`: the sum of (j + 1) * entry(count - 1 - j) mod P, so the newest
+// entry has weight 1 and the result depends on the order of the entries.
+// `entry_at(q)` returns the entry of position q.
+template <typename EntryAt>
+std::int64_t window_conv(std::uint64_t count,
+                         std::size_t window,
+                         EntryAt&& entry_at) {
+  const std::uint64_t n = std::min<std::uint64_t>(count, window);
+  std::uint64_t sum = 0;
+  for (std::uint64_t j = 0; j < n; ++j) {
+    const auto entry = static_cast<std::uint64_t>(entry_at(count - 1 - j));
+    sum = (sum + ((j + 1) % kRecurrentModulus) * entry) % kRecurrentModulus;
+  }
+  return static_cast<std::int64_t>(sum);
 }
 
 std::size_t filled_tokens(std::uint64_t remaining, std::size_t page_tokens) {
@@ -716,11 +803,19 @@ Snapshot::State deep_copy(RuntimeContext& context,
   copy.recurrent = allocate_recurrent(context, source.recurrent->values);
   bytes += static_cast<std::uint64_t>(source.recurrent->values.size()) *
            sizeof(std::int64_t);
+  if (source.window) {
+    // Slots are copied in place: the slot of a position is fixed by the
+    // position alone.
+    copy.window = allocate_window(context, source.window->slots);
+    bytes += static_cast<std::uint64_t>(source.window->slots.size()) *
+             sizeof(std::int64_t);
+  }
   copied_bytes = bytes;
   return copy;
 }
 
-StateView view_of(const Snapshot::State& state, std::size_t page_tokens) {
+StateView view_of(const Snapshot::State& state, const Config& config) {
+  const std::size_t page_tokens = config.attention_page_tokens;
   StateView view;
   view.position = state.position;
   view.attention_tokens.reserve(static_cast<std::size_t>(state.position));
@@ -734,12 +829,24 @@ StateView view_of(const Snapshot::State& state, std::size_t page_tokens) {
   }
   view.recurrent_state = state.recurrent->values;
   view.rng_state = state.rng_state;
+  if (state.window) {
+    const std::size_t window = config.window_tokens;
+    const std::uint64_t n = std::min<std::uint64_t>(state.position, window);
+    view.window_state.reserve(static_cast<std::size_t>(n));
+    for (std::uint64_t q = state.position - n; q < state.position; ++q) {
+      view.window_state.push_back(
+          state.window->slots.at(window_slot(q, window)));
+    }
+  }
   return view;
 }
 
+// `window_conv` is the window convolution at `position`; 0 without a window,
+// which leaves the logits exactly as without the component.
 std::vector<float> logits_for(std::uint64_t position,
                               std::uint64_t rng_state,
                               std::span<const std::int64_t> recurrent_state,
+                              std::int64_t window_conv,
                               const Config& config) {
   std::vector<float> logits(config.vocabulary_size, 0.0F);
   for (std::uint32_t token = 0; token < config.vocabulary_size; ++token) {
@@ -747,9 +854,11 @@ std::vector<float> logits_for(std::uint64_t position,
         static_cast<std::size_t>(token) % recurrent_state.size();
     const auto recurrent =
         static_cast<std::uint64_t>(recurrent_state[recurrent_index]);
-    const std::uint64_t mixed = splitmix64(
-        rng_state ^ (static_cast<std::uint64_t>(token) * kMixConstant) ^
-        recurrent ^ (position * 0x517cc1b727220a95ULL));
+    const std::uint64_t mixed =
+        splitmix64(rng_state ^
+                   (static_cast<std::uint64_t>(token) * kMixConstant) ^
+                   recurrent ^ (position * kPositionMix)) ^
+        (static_cast<std::uint64_t>(window_conv) * kWindowMix);
     const auto bucket = static_cast<std::uint32_t>(mixed % 2'000'001ULL);
     logits[token] = static_cast<float>(bucket) / 100'000.0F - 10.0F;
   }
@@ -757,15 +866,19 @@ std::vector<float> logits_for(std::uint64_t position,
 }
 
 // Applies one token at `position` to the recurrent and sampling components.
-// The caller writes the token into the attention history separately.
+// `window_conv` is the window convolution including this token's entry (0
+// without a window). The caller writes the token into the attention history
+// and the window separately.
 void apply_token(std::span<std::int64_t> recurrent_state,
                  std::uint64_t& rng_state,
                  std::uint64_t position,
-                 TokenId token) {
+                 TokenId token,
+                 std::int64_t window_conv) {
   for (std::size_t index = 0; index < recurrent_state.size(); ++index) {
     const auto prior = static_cast<std::uint64_t>(recurrent_state[index]);
     const auto contribution =
-        (static_cast<std::uint64_t>(token) + 1ULL) * (index + 1ULL) + position;
+        (static_cast<std::uint64_t>(token) + 1ULL) * (index + 1ULL) + position +
+        static_cast<std::uint64_t>(window_conv);
     recurrent_state[index] = static_cast<std::int64_t>(
         (prior * 1'315'423'911ULL + contribution) % kRecurrentModulus);
   }
@@ -790,8 +903,9 @@ void apply_token(std::span<std::int64_t> recurrent_state,
 //   publish  in commit(), move the staged storage into the published state.
 // Writes never touch storage another snapshot or branch can observe: an
 // exclusively owned tail page is written only at slots beyond the published
-// position, and a recurrent buffer that is not copied is staged in a private
-// working copy.
+// position, a recurrent buffer that is not copied is staged in a private
+// working copy, and the entries for a window ring that is not copied are
+// staged in an overlay that commit() writes into the ring.
 class ReferenceStage {
  public:
   // At most `capacity` tokens can be applied. The page table is reserved for
@@ -806,6 +920,7 @@ class ReferenceStage {
         rng_state_(published.rng_state) {
     begin_attention();
     begin_recurrent();
+    begin_window();
   }
 
   ReferenceStage(const ReferenceStage&) = delete;
@@ -819,9 +934,11 @@ class ReferenceStage {
     }
     if (applied_ == 0) {
       stage_recurrent_copy();
+      stage_window_copy();
     }
     write_attention(token);
-    apply_token(recurrent_.values, rng_state_, position_, token);
+    const std::int64_t conv = write_window(token);
+    apply_token(recurrent_.values, rng_state_, position_, token, conv);
     ++position_;
     ++applied_;
   }
@@ -835,14 +952,20 @@ class ReferenceStage {
         applied_ == 0
             ? std::span<const std::int64_t>(published_.recurrent->values)
             : std::span<const std::int64_t>(recurrent_.values);
-    return logits_for(position_, rng_state_, recurrent, context_.config);
+    std::int64_t conv = 0;
+    if (window_.size != 0) {
+      conv = window_conv(position_, window_.size,
+                         [this](std::uint64_t q) { return staged_entry(q); });
+    }
+    return logits_for(position_, rng_state_, recurrent, conv, context_.config);
   }
 
-  // Publishes attention, recurrent, and scalar state at the same boundary
-  // and records the bytes copied on write.
+  // Publishes attention, recurrent, window, and scalar state at the same
+  // boundary and records the bytes copied on write.
   void commit() noexcept {
     publish_attention();
     publish_recurrent();
+    publish_window();
     published_.position = position_;
     published_.rng_state = rng_state_;
     context_.ledger.record_copy(detail::CopyKind::Mutation, copied_bytes_);
@@ -871,6 +994,22 @@ class ReferenceStage {
     std::span<std::int64_t> values;
   };
 
+  struct Window {
+    // Config::window_tokens, or 0 when the state has no window.
+    std::size_t size = 0;
+    // The published ring is referenced only by this branch.
+    bool exclusive = false;
+    // Copy of a shared published ring, made at the first token and written
+    // directly; it replaces the published ring at commit.
+    std::shared_ptr<detail::WindowBuffer> fresh;
+    // Entries staged for an exclusive published ring, which is not written
+    // before commit. The entry of staged position q is at
+    // (q - start) mod overlay.size(); overlay.size() is min(capacity, W), so
+    // it holds the newest entry of every residue the advance can still read.
+    std::vector<std::int64_t> overlay;
+    std::uint64_t start = 0;
+  };
+
   void begin_attention() {
     attention_.page_tokens = context_.config.attention_page_tokens;
     attention_.published_pages = published_.pages.size();
@@ -890,6 +1029,98 @@ class ReferenceStage {
 
   void begin_recurrent() noexcept {
     recurrent_.exclusive = published_.recurrent.use_count() == 1;
+  }
+
+  void begin_window() noexcept {
+    if (!published_.window) {
+      return;
+    }
+    window_.size = context_.config.window_tokens;
+    window_.start = position_;
+    // As for the other components, owner counts can only fall while this
+    // branch is Advancing.
+    window_.exclusive = published_.window.use_count() == 1;
+  }
+
+  // Called before the first token is applied.
+  void stage_window_copy() {
+    if (window_.size == 0) {
+      return;
+    }
+    if (window_.exclusive) {
+      window_.overlay.assign(
+          static_cast<std::size_t>(
+              std::min<std::uint64_t>(capacity_, window_.size)),
+          0);
+    } else {
+      // First independent mutation of a shared ring: copy all of it, slot
+      // for slot.
+      window_.fresh = allocate_window(context_, published_.window->slots);
+      copied_bytes_ += static_cast<std::uint64_t>(window_.size) *
+                       sizeof(std::int64_t);
+    }
+  }
+
+  // The window entry of position q, for position() - W <= q < position(), as
+  // staged by this advance. For q >= start the overlay entry was written
+  // when q was staged and not overwritten since: the next position that
+  // shares it is q + overlay.size(), which is either q + W (outside the
+  // window) or beyond start + capacity (never staged). This holds however
+  // many of the reserved tokens have been applied.
+  [[nodiscard]] std::int64_t staged_entry(std::uint64_t q) const {
+    const std::size_t slot = window_slot(q, window_.size);
+    if (window_.fresh) {
+      return window_.fresh->slots.at(slot);
+    }
+    if (q >= window_.start) {
+      return window_.overlay.at(static_cast<std::size_t>(
+          (q - window_.start) % window_.overlay.size()));
+    }
+    return published_.window->slots.at(slot);
+  }
+
+  // Stages the window entry of `token` at position() and returns the
+  // convolution that includes it; 0 without a window.
+  std::int64_t write_window(TokenId token) {
+    if (window_.size == 0) {
+      return 0;
+    }
+    const std::int64_t entry =
+        window_entry(token, position_, recurrent_.values[0]);
+    if (window_.fresh) {
+      window_.fresh->slots.at(window_slot(position_, window_.size)) = entry;
+    } else {
+      window_.overlay.at(static_cast<std::size_t>(
+          (position_ - window_.start) % window_.overlay.size())) = entry;
+    }
+    return window_conv(position_ + 1, window_.size,
+                       [this](std::uint64_t q) { return staged_entry(q); });
+  }
+
+  void publish_window() noexcept {
+    if (window_.fresh) {
+      published_.window = std::move(window_.fresh);
+      return;
+    }
+    if (window_.size == 0 || applied_ == 0) {
+      return;
+    }
+    // The newest min(applied_, W) staged positions, each into its own slot.
+    // The overlay holds min(capacity_, W) entries, so it can be larger than
+    // the number of tokens applied when the advance stopped early; only
+    // positions this advance staged are published. Each of them is still
+    // in the overlay: positions q and q + overlay.size() share an entry,
+    // and q + overlay.size() >= q + W or is beyond the applied tokens.
+    // Indexing is in range: start <= q < position_ and q mod W < W.
+    const std::size_t entries = window_.overlay.size();
+    const std::uint64_t publish =
+        std::min<std::uint64_t>(applied_, entries);
+    std::vector<std::int64_t>& slots = published_.window->slots;
+    for (std::uint64_t q = position_ - publish; q < position_; ++q) {
+      slots[window_slot(q, window_.size)] =
+          window_.overlay[static_cast<std::size_t>((q - window_.start) %
+                                                   entries)];
+    }
   }
 
   // Called before the first token is applied.
@@ -960,6 +1191,7 @@ class ReferenceStage {
   std::size_t capacity_;
   Attention attention_;
   Recurrent recurrent_;
+  Window window_;
   std::uint64_t position_;
   std::uint64_t rng_state_;
   std::size_t applied_ = 0;
@@ -1320,7 +1552,20 @@ Result<AdvanceResult> detail::OperationRunner::execute(
     }
     // Reference model: stage the tokens one at a time, with the failure
     // injection and cancellation checks between tokens, then publish.
-    ReferenceStage stage(context, control.state, token_ids.size());
+    // With test hooks the stage reserves room for W + 1 more tokens than
+    // are applied, so every hooked advance also commits a stage that stopped
+    // short of its capacity, as a generation loop that meets a stop token
+    // does. The reservation must not change any output.
+    std::size_t capacity = token_ids.size();
+    if (hooks) {
+      const std::uint64_t slack =
+          static_cast<std::uint64_t>(context.config.window_tokens) + 1U;
+      if (slack <= std::numeric_limits<std::uint64_t>::max() -
+                       control.state.position - capacity) {
+        capacity += static_cast<std::size_t>(slack);
+      }
+    }
+    ReferenceStage stage(context, control.state, capacity);
     for (const TokenId token : token_ids) {
       stage.apply(token);
       if (hooks && hooks->fail_after_token_count(stage.applied())) {
@@ -1677,7 +1922,7 @@ Result<StateView> Runtime::inspect(const Snapshot& snapshot) const {
   if (context_->backend) {
     return context_->backend->view(*snapshot.state_->backend);
   }
-  return view_of(*snapshot.state_, context_->config.attention_page_tokens);
+  return view_of(*snapshot.state_, context_->config);
 }
 
 Result<StateView> Runtime::inspect(const Branch& branch) const {
@@ -1713,7 +1958,7 @@ Result<StateView> Runtime::inspect(const Branch& branch) const {
   if (context_->backend) {
     return context_->backend->view(*control->state.backend);
   }
-  return view_of(control->state, context_->config.attention_page_tokens);
+  return view_of(control->state, context_->config);
 }
 
 MemoryStats Runtime::memory_stats() const {
@@ -1737,6 +1982,10 @@ Result<Runtime> detail::RuntimeFactory::create(
   // hand the branch's state to the snapshot without a reference-model copy.
   config.storage_mode = StorageMode::Shared;
   config.max_live_state_bytes = 0;
+  if (config.window_tokens != 0) {
+    return make_error(ErrorCode::InvalidArgument,
+                      "window_tokens is supported only by the reference model");
+  }
   std::string reason;
   if (!valid_config(config, &reason)) {
     return make_error(ErrorCode::InvalidArgument, std::move(reason));
