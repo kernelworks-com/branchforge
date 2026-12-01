@@ -365,8 +365,9 @@ checkpoint/replay, eviction policies, real-model benchmarks, packaging of the
 llama.cpp adapter, and GPU backends remain future work.
 
 Concurrent use is tested by running calls from several threads; there is no
-ThreadSanitizer job in CI. ThreadSanitizer has been run only locally, on the
-reference-model tests and once on the llama.cpp tests, with no reports.
+ThreadSanitizer job in CI. ThreadSanitizer has been run only locally, on one
+Apple M2 Pro: on the reference-model tests and a few times on the llama.cpp
+tests, with no reports.
 
 Model and adapter compatibility is represented by each runtime's context
 ownership; snapshots cannot be used with another runtime. External application

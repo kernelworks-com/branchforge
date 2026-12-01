@@ -19,8 +19,9 @@ Release jobs then build a second tree with `BRANCHFORGE_BACKEND_LLAMA_CPP=ON`
 and run CTest there, including `branchforge_llama_cpp_tests`; llama.cpp is
 fetched shallowly at the commit pinned in `cmake/BranchforgeLlamaCpp.cmake`.
 The sanitizer job does not build the llama.cpp backend. There is no
-ThreadSanitizer job; it has been run only locally, on the reference-model
-tests and once on the llama.cpp tests, with no reports. No GPU or serving
+ThreadSanitizer job; it has been run only locally, on one Apple M2 Pro: on
+the reference-model tests and a few times on the llama.cpp tests, with no
+reports. No GPU or serving
 engine is tested. Actions are pinned to immutable revisions; repository access is
 read-only and checkout credentials are not persisted. Tests must exist to pass.
 CTest includes `branchforge_benchmark --quick` only as a smoke test of the
