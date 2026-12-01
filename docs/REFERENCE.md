@@ -19,12 +19,14 @@ auto kept = runtime.discard_or_keep(
 ```
 
 `advance` consumes exactly the supplied token IDs. The sequence is not a token
-budget, and generation or sampling is not part of this milestone. An empty
-sequence is valid and returns logits for the current boundary without changing
-state.
+budget; to let the runtime choose tokens, use
+[`sample_and_advance`](#sampling). An empty sequence is valid and returns
+logits for the current boundary without changing state.
 
 Snapshots are immutable and copyable. A snapshot covers the toy model's
-append-only attention history, recurrent state, position, and sampling state.
+append-only attention history, recurrent state, optional
+[sliding window](#sliding-window), position, `rng_state`, and the
+[sampling stream](#sampling-streams-and-fork-modes).
 
 ## State storage
 
@@ -35,21 +37,24 @@ same `StateView`, logits, errors, and handle behavior; only storage cost differs
   `Config::attention_page_tokens` tokens (default 16). Snapshots and branches
   share pages by reference count. Filled slots are never rewritten; a branch
   appends in place only to a page it holds alone, and copies a shared partially
-  filled tail page before its first write (copy-on-write). Recurrent state is
-  shared at `fork` and copied in full on the branch's first non-empty `advance`,
-  so that advance pays the copy that `fork` skipped. KEEP hands the branch's
-  storage to the new snapshot without copying.
+  filled tail page before its first write (copy-on-write). Recurrent state and
+  the window ring are shared at `fork` and copied in full on the branch's first
+  advance that applies a token, if they are still shared then, so that advance
+  pays the copy that `fork` skipped. KEEP hands the branch's storage to the new
+  snapshot without copying.
 - `StorageMode::EagerCopy`: `fork` and KEEP copy every component, as the
   runtime did before sharing was added. It is kept as the correctness baseline.
 
-`advance` stages its changes and publishes attention, recurrent, and sampling
-state together at the new boundary. A failed advance or KEEP publishes nothing
+`advance` and `sample_and_advance` stage their changes and publish attention,
+recurrent, window and scalar state (position, `rng_state`, sampling stream)
+together at the new boundary. A failed advance or KEEP publishes nothing
 and frees whatever it staged. For failure atomicity, an advance on unshared
-recurrent state computes in a temporary working copy that is not counted as
-live state.
+recurrent state computes in a temporary working copy, and an advance on an
+unshared window ring stages its new entries in a temporary overlay of at most
+W entries; neither is counted as live state.
 
-`Runtime::memory_stats()` reports live attention pages and recurrent buffers
-with their bytes (each physical allocation counted once, pages at full
+`Runtime::memory_stats()` reports live attention pages, recurrent buffers and
+window buffers with their bytes (each physical allocation counted once, pages at full
 capacity), bytes referenced by more than one snapshot or branch, cumulative
 bytes copied by fork, KEEP, and copy-on-write/first-advance mutation, and
 cumulative allocations and frees. Handle and page-table metadata is not counted.
@@ -61,10 +66,11 @@ its live states, not storage owned by Branchforge; it is always 0 for the
 reference model.
 
 `Config::max_live_state_bytes` (0 means unlimited) caps live page and buffer
-bytes. An operation that would exceed it returns `ResourceExhausted` and leaves
+bytes, window buffers included. An operation that would exceed it returns `ResourceExhausted` and leaves
 every branch and snapshot at its prior boundary; retained snapshots are never
 evicted. In Shared mode `fork`, KEEP, and empty advances allocate no counted
-storage, so the budget can only reject `root_snapshot` and non-empty advances;
+storage, so the budget can only reject `root_snapshot`, non-empty advances and
+generations that feed a token;
 in EagerCopy mode it can also reject `fork` and KEEP. Budget outcomes therefore
 depend on the storage mode.
 
@@ -134,6 +140,208 @@ The state tables for operations are in [the semantics page](SEMANTICS.md).
 The llama.cpp runtime always uses one worker thread, because
 `LlamaCppConfig` has no field for it; its engine calls are serialized anyway.
 
+## Sampling
+
+`Runtime::sample_and_advance(branch, config)` lets the runtime choose tokens
+from the branch's logits and feed them to the branch, in one synchronous
+call:
+
+```cpp
+branchforge::SamplingConfig sampling;
+sampling.temperature = 0.8;
+sampling.top_k = 40;
+sampling.max_tokens = 16;
+sampling.stop_tokens = {2};
+auto generated = runtime.sample_and_advance(branch.value(), sampling);
+// generated.value().tokens: the tokens fed, in order
+// generated.value().stop_token: the stop token that ended the call, if any
+```
+
+| `SamplingConfig` field | Default | Meaning |
+|---|---|---|
+| `temperature` | 1.0 | 0 (or -0) is greedy decoding: the largest logit, lowest token ID on ties; `top_k` and `top_p` are then ignored. Otherwise it must be positive and finite, and `1.4426950408889634 / temperature` must be finite. |
+| `top_k` | 0 | Keep only the k most likely tokens; 0 turns top-k off. |
+| `top_p` | 1.0 | Keep the smallest set of most likely tokens whose weight reaches this fraction of the total; must be in (0, 1], and 1 turns top-p off. |
+| `max_tokens` | 1 | Most tokens one call feeds. 0 is legal: nothing is drawn and the current logits are returned. |
+| `stop_tokens` | empty | A sampled token in this list ends the call. It is reported in `SampleResult::stop_token` and not fed. |
+
+`SampleResult` holds the branch `position` after the call, the fed `tokens`,
+the optional `stop_token`, and the `logits` at that position (the values
+`advance(branch, {})` would return there).
+
+Rules:
+
+- **One draw per sampled token.** Every sampled token uses exactly one random
+  value from the branch's [sampling stream](#sampling-streams-and-fork-modes),
+  including a greedy choice and a stop token. `advance` never draws.
+- **Equal to the one-token loop.** A call gives the same tokens, state, stream
+  and logits as a loop of `advance(branch, {})`, choosing one token from the
+  returned logits with the next draw, and `advance(branch, {token})`. So a
+  generation does not depend on how it is split into calls: one call with
+  `max_tokens` 16 equals 16 calls with `max_tokens` 1. The tests check this
+  bit for bit on the reference model in both storage modes, with and without
+  a window, and on the llama.cpp backend with per-sequence caches.
+- **All or nothing.** On any error the branch's position, state, sampling
+  stream and the live `memory_stats()` figures are unchanged, and repeating
+  the call gives the identical result. Tokens chosen before the failure are
+  not reported.
+- **Synchronous only.** There is no asynchronous form and no way to cancel a
+  generation in progress. While the call runs, other calls on the branch
+  return `Busy`, as for `advance`.
+- **Position limit.** `position + max_tokens` must not exceed
+  `Config::max_position`. This is checked before sampling, so a call that a
+  stop token would end early is still rejected.
+
+Errors, in the order they are checked:
+
+| Condition | `ErrorCode` |
+|---|---|
+| Runtime moved-from, or branch handle empty | `InvalidHandle` |
+| Branch belongs to another runtime | `WrongRuntime` |
+| Another call or an `advance_async` operation holds the branch | `Busy` |
+| Branch was kept or discarded | `StaleHandle` |
+| Temperature negative, NaN, infinite, or so small that `1.4426950408889634 / temperature` is not finite | `InvalidArgument` |
+| `top_p` NaN or outside (0, 1] | `InvalidArgument` |
+| `Config::vocabulary_size` above 2^23 | `InvalidArgument` |
+| A stop token `>= vocabulary_size` | `InvalidToken` |
+| `max_tokens >= 1` on a backend state with no logits (a llama.cpp branch at position 0) | `InvalidArgument` |
+| `position + max_tokens > max_position` | `PositionLimit` |
+| Allocation fails or `max_live_state_bytes` would be exceeded | `ResourceExhausted` |
+| Logits contain NaN or +inf, have no finite value, or have the wrong length | `InternalFailure` |
+
+The configuration checks run even when `max_tokens` is 0. The reference
+model's logits are always finite, so the last row can only come from a model
+backend.
+
+### How a token is chosen
+
+The selection is a fixed integer approximation of softmax sampling, so the
+same logits and the same random value give the same token on every platform.
+It is implemented in [`src/sampler.cpp`](../src/sampler.cpp):
+
+1. The random value of draw `i` of stream `(seed, stream_id)` is a
+   Philox4x32-10 block keyed by `seed`, with `i` and `stream_id` in the
+   counter.
+2. NaN or +inf in the logits is an error; -inf logits have weight zero.
+3. With temperature 0 the largest logit wins, lowest ID on ties.
+4. Otherwise each token's weight is an integer approximation of
+   `2^40 * exp((logit - max_logit) / temperature)`, computed from fixed
+   tables with integer arithmetic. A token whose exact weight would be below
+   2^-40 of the largest gets weight zero and is never chosen.
+5. Tokens are ranked by logit (descending, -0 equal to +0), then by ID
+   (ascending). Top-k keeps the first k of that ranking. Top-p then keeps the
+   shortest prefix of the remaining ranking whose weight sum reaches
+   `ceil(total * floor(top_p * 2^32) / 2^32)`, and always at least one token.
+6. The chosen token is the first kept token, in ascending ID order, whose
+   running weight sum exceeds `floor(r * total / 2^64)`, where `r` is the
+   64-bit random value and `total` the kept weight.
+
+Stop tokens take part in the selection like any other token. The vocabulary
+is limited to 2^23 tokens so that the weight sums fit in 64 bits. The
+results assume the default floating-point environment (round to nearest, no
+flush-to-zero or denormals-are-zero mode); `src/sampler.cpp` refuses to
+compile with `-ffast-math`.
+
+Evidence for "every platform": the kernel's hard-coded constants and the
+sampler's golden stream IDs and token sequences on the reference model pass
+on four CI jobs: Ubuntu 24.04 GCC 13 x86-64 Release, Ubuntu 24.04 Clang 18
+Debug with address and undefined-behavior sanitizers, macOS 15 arm64 Apple
+Clang Release, and Ubuntu 24.04 arm64 GCC 13 Release. Other compilers and
+platforms have not been tried. This covers the token choice only: a model
+backend's logits can differ between platforms (llama.cpp's do), and then so
+do the sampled tokens.
+
+Top-p sorts the remaining candidates (all tokens with a nonzero weight when
+top-k is off); it is not optimised. Measured costs per sampled token are in
+[the benchmark page](BENCHMARKS.md#sampling-kernel-timing).
+
+## Sampling streams and fork modes
+
+Every snapshot and branch carries a `SamplingStream` (`seed`, `stream_id`,
+`draws`), reported as `StateView::sampling`. Draw `i` of a stream depends
+only on `(seed, stream_id, i)`, so a branch's samples depend only on its
+stream and its logits, not on timing, threads or other branches. A root
+snapshot has the stream (0, 0, 0). `advance` leaves the stream unchanged;
+each sampled token adds one to `draws`. KEEP stores the branch's stream in
+the snapshot unchanged.
+
+`fork(snapshot, ForkOptions)` chooses the new branch's stream;
+`fork(snapshot)` is the same as `fork(snapshot, ForkOptions{})`:
+
+| `ForkOptions::stream` | Branch stream |
+|---|---|
+| `StreamMode::Split` (default) | A child stream of its own, `(seed, child_id, 0)` with the snapshot's seed, where `child_id` is derived with Philox from the snapshot's `stream_id`, its `draws` and the split index k. |
+| `StreamMode::Clone` | The snapshot's stream itself, so the branch repeats the continuation of the branch the snapshot was kept from. |
+| `StreamMode::Seed` | `(ForkOptions::seed, 0, 0)`. Seed 0 gives the same stream as a root snapshot. |
+
+`ForkOptions::seed` must be 0 unless the mode is `Seed`; a nonzero seed with
+another mode, or a mode value outside the enumeration, returns
+`InvalidArgument`.
+
+The split index k counts the earlier successful Split forks of the same
+snapshot. Copies of a `Snapshot` handle share one counter, and all root
+snapshots of a runtime share one. A snapshot made by KEEP starts its own
+counter at 0; because the Split derivation includes the stream's `draws`, its
+children still differ from those of the snapshot it descends from. Clone and
+Seed forks and failed forks take no index. Forking the same snapshot again
+therefore gives a new stream, and repeating the same sequence of forks in a
+new runtime gives the same streams. When several threads fork one snapshot
+with Split at the same time, they receive the indices in an unspecified
+order. The counter is not part of the boundary: it is not in `StateView`,
+and forking never changes `inspect(snapshot)`.
+
+Child stream IDs are 64-bit Philox outputs, not a counter, so two different
+children are not guaranteed to get different IDs; in every test they did.
+
+`StateView::rng_state` is something else: mixing state of the reference
+model that changes with every token, feeds the logits, and is copied
+unchanged by every fork. It is not the sampler's stream and is never used to
+draw tokens. The llama.cpp backend reports it as 0.
+
+## Sliding window
+
+`Config::window_tokens` (W) adds a sliding-window component to the reference
+model. The default 0 turns it off. The maximum is 2^20 (1048576); a larger
+value is rejected with `InvalidArgument` by `Runtime::create`, and the
+`Runtime(Config)` constructor throws `std::invalid_argument`.
+
+- With W > 0 each token at position p writes one 64-bit entry into slot
+  `p mod W` of a ring of W entries. The entry depends on the token, its
+  position and the recurrent state before it, so the window cannot be
+  rebuilt from the token history alone.
+- A convolution over the newest `min(p + 1, W)` entries, weighted by
+  recency so that their order matters, feeds both the recurrent update and
+  the logits. Its cost grows with W for every token and every logits
+  computation; it has not been benchmarked.
+- `StateView::window_state` lists the newest `min(position, W)` entries,
+  oldest first. It is empty when the window is off and on a model backend.
+
+Storage is one ring of `W * 8` bytes per distinct state:
+
+- `root_snapshot()` allocates a zeroed ring.
+- `StorageMode::Shared`: `fork` shares the ring. The branch's first advance
+  that applies a token copies the whole ring if it is still shared, counted
+  in `mutation_copied_bytes`; a ring the branch holds alone is updated at
+  commit from the staging overlay, without a copy. Empty advances,
+  `max_tokens` 0 and a generation that stops at its first choice copy
+  nothing. KEEP hands the ring to the snapshot.
+- `StorageMode::EagerCopy`: `fork` copies the ring (`fork_copied_bytes`) and
+  KEEP copies it (`keep_copied_bytes`).
+
+`MemoryStats::live_window_buffers` and `live_window_bytes` count the live
+rings, each at `W * 8` bytes. Window bytes also count toward
+`max_live_state_bytes`, `shared_bytes`, the three copied-byte counters and
+the allocation and free counters, like recurrent buffers. The staging
+overlay is transient and not counted.
+
+With W = 0 nothing is allocated, and states, logits and memory figures are
+those of 0.3.0: `branchforge_golden_tests` compares them with digests
+recorded from 0.3.0.
+
+The window exists in the reference model only. A llama.cpp runtime has no
+window setting, its `Config::window_tokens` is 0 and `window_state` is
+empty; [the llama.cpp page](LLAMA_CPP.md#sliding-window) explains why.
+
 ## llama.cpp backend
 
 An optional, experimental backend runs the same API on llama.cpp:
@@ -146,17 +354,22 @@ and is not installed. Its numerical contract, capacity limits, extra
 
 ## Scope and limitations
 
-A branch accepts one advance at a time and reports `Busy` to any other call
-while one is outstanding; a discard during an advance returns `Busy`. A
-synchronous `advance` cannot be cancelled, and cancellation never interrupts
-work inside one llama.cpp chunk. There are no device leases, waiting
-backpressure, or device memory yet. Finer-grained recurrent deltas, sliding-window components,
+A branch accepts one advance or generation at a time and reports `Busy` to
+any other call while one is outstanding; a discard during an advance returns
+`Busy`. A synchronous `advance` or `sample_and_advance` cannot be cancelled,
+and cancellation never interrupts work inside one llama.cpp chunk. There are
+no device leases, waiting backpressure, or device memory yet. Asynchronous
+sampling, further sampling methods (such as min-p or repetition penalties),
+a sliding window on the llama.cpp backend, finer-grained recurrent deltas,
 checkpoint/replay, eviction policies, real-model benchmarks, packaging of the
 llama.cpp adapter, and GPU backends remain future work.
 
+Concurrent use is tested by running calls from several threads; there is no
+ThreadSanitizer job in CI. ThreadSanitizer has been run only locally, on the
+reference-model tests and once on the llama.cpp tests, with no reports.
+
 Model and adapter compatibility is represented by each runtime's context
-ownership; snapshots cannot be used with another runtime. Sampling stream
-splitting and a separate sampler API remain future work. External application
+ownership; snapshots cannot be used with another runtime. External application
 side effects are outside the runtime's state boundary. The public `TestHooks`
 type exists for deterministic semantic tests of Busy, failure atomicity and
 cancellation (it can pause an asynchronous advance before it starts, after a

@@ -12,11 +12,15 @@ The workflow runs on pull requests, pushes to `main`, and manual dispatch.
 All jobs build the portable CPU implementation and run CTest. The three Release
 jobs also run `scripts/check_install.py`: it installs into a temporary prefix,
 builds and runs a separate CMake project against the installed
-`branchforge::branchforge` package, and runs the installed demo. The three
+`branchforge::branchforge` package (it advances, keeps and inspects a branch,
+and checks `sample_and_advance` against the one-token loop), and runs the
+installed demo. The three
 Release jobs then build a second tree with `BRANCHFORGE_BACKEND_LLAMA_CPP=ON`
 and run CTest there, including `branchforge_llama_cpp_tests`; llama.cpp is
 fetched shallowly at the commit pinned in `cmake/BranchforgeLlamaCpp.cmake`.
-The sanitizer job does not build the llama.cpp backend. No GPU or serving
+The sanitizer job does not build the llama.cpp backend. There is no
+ThreadSanitizer job; it has been run only locally, on the reference-model
+tests and once on the llama.cpp tests, with no reports. No GPU or serving
 engine is tested. Actions are pinned to immutable revisions; repository access is
 read-only and checkout credentials are not persisted. Tests must exist to pass.
 CTest includes `branchforge_benchmark --quick` only as a smoke test of the
@@ -31,8 +35,8 @@ published package release. Pull requests do not run the delivery job.
 
 Releases use a separate workflow, `release.yml`, triggered by a `v*` tag or a
 manual dispatch with a tag. It checks the tag against the CMake project version,
-reruns the test matrix, builds binary bundles for Linux x86_64, Linux arm64 and
-macOS arm64, builds and tests a source archive that must contain no local
+reruns the four CPU test jobs (without the llama.cpp backend build), builds
+binary bundles for Linux x86_64, Linux arm64 and macOS arm64, builds and tests a source archive that must contain no local
 planning or tool files, and creates a draft GitHub release with `SHA256SUMS`.
 Only that final job has write access. See [releasing](../docs/RELEASING.md).
 

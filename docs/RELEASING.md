@@ -17,7 +17,8 @@ and always start as a draft. Nothing is published until a maintainer does it.
    To rebuild a draft without a new tag, run the workflow manually with the tag
    as input; it builds the commit the workflow is dispatched on.
 3. **Draft.** The workflow fails unless the tag equals the CMake project version.
-   It then runs the CI test matrix, builds `branchforge-X.Y.Z-<platform>.tar.gz`
+   It then runs the four CPU test jobs of the CI matrix (without the llama.cpp
+   backend build), builds `branchforge-X.Y.Z-<platform>.tar.gz`
    for `linux-x86_64`, `linux-arm64` and `macos-arm64` by installing into a staged
    prefix and running the staged `bin/branchforge_demo`, builds and tests the
    `git archive` source tarball `branchforge-X.Y.Z.tar.gz` after checking that it

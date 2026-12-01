@@ -73,8 +73,13 @@ Differences from the reference model:
 - `advance` returns the logits after the last supplied token. An empty
   `advance` returns the logits stored for the current boundary; at the root,
   where no token has been processed, that is an empty vector.
-- `inspect` returns the position and the token history. `recurrent_state` is
-  empty and `rng_state` is 0: the engine's state is not exposed.
+- `inspect` returns the position, the token history and the sampling stream.
+  `recurrent_state` and `window_state` are empty and `rng_state` is 0: the
+  engine's state is not exposed.
+- `sample_and_advance` with `max_tokens >= 1` at position 0 returns
+  `InvalidArgument`, because no logits exist there; advance by at least one
+  token first. `max_tokens` 0 at position 0 succeeds with empty logits.
+- There is no sliding window; see [below](#sliding-window).
 - Logging goes to llama.cpp's default log handler (stderr).
 
 ## How state maps to the engine
@@ -84,6 +89,7 @@ Differences from the reference model:
 | root snapshot | no engine state |
 | `fork(snapshot)` | the branch refers to the snapshot's engine sequence; no engine call |
 | `advance(branch, tokens)` | `llama_memory_seq_cp` of the branch's sequence into a free scratch sequence, then `llama_process` of the tokens into it; on success the scratch sequence becomes the branch's sequence and the old one is released |
+| `sample_and_advance(branch, config)` | one `llama_memory_seq_cp` into a scratch sequence, then one single-token `llama_process` call per sampled token; published like `advance` (see [Generation](#generation)) |
 | KEEP | the snapshot takes the branch's sequence; no engine call |
 | DISCARD, last release of a snapshot | whole-sequence `llama_memory_seq_rm` once no snapshot or branch refers to the sequence |
 
@@ -108,6 +114,61 @@ Separate runtimes, even on the same model file, are
 independent; snapshots and branches of one are rejected by the other with
 `WrongRuntime`.
 
+## Generation
+
+`sample_and_advance` works on this backend with the same rules as on the
+reference model (see [the reference](REFERENCE.md#sampling)); token
+selection and sampling streams are done by Branchforge, not by llama.cpp's
+samplers.
+
+- A call with `max_tokens >= 1` copies the branch's sequence into a scratch
+  sequence once, then decodes one token per `llama_process` call, choosing
+  each token from the logits at the boundary reached so far. A call that stops at its
+  first choice still pays the copy.
+- The runtime's engine lock is held for the whole call, so other advances
+  and generations on the same runtime wait until it ends. `max_tokens` 0
+  does not touch the engine.
+- It is all or nothing, like `advance`: any failure removes the scratch
+  sequence and leaves the branch, its token history, logits, stream and
+  `engine_state_bytes` unchanged. With a full unified cache it returns
+  `ResourceExhausted`.
+- With per-sequence caches (the default) a generation of k tokens equals
+  the loop of `advance(branch, {})` and `advance(branch, {token})` bit for
+  bit, and also k calls with `max_tokens` 1 and a fresh one-token-per-call
+  replay; `branchforge_llama_cpp_tests` checks this with `memcmp` on the
+  generated model. It is not guaranteed to equal one multi-token `advance` of
+  the same tokens, because llama.cpp's logits depend on how tokens are
+  grouped into calls (see the numerical contract).
+- With `unified_cache = true` this equality is not promised, as for
+  `advance`; the tests then compare only token histories and draw counts.
+- There is no asynchronous generation and no way to cancel one.
+
+The sampling kernel picks the same token for the same logits and stream on
+every platform tested (see [the reference](REFERENCE.md#how-a-token-is-chosen)),
+but llama.cpp's logits are not bit-identical across platforms. On
+this backend sampled tokens are therefore reproducible only with the same
+build, machine, thread count and call schedule.
+
+## Sliding window
+
+The reference model's sliding-window component (`Config::window_tokens`) is
+not available here: `LlamaCppConfig` has no window setting, and the
+internal backend factory rejects a nonzero value.
+
+A model's own short-range state already lives in the engine sequence (in
+llama.cpp's source, LFM2's convolution state is part of its recurrent
+cache), so forks copy it with the rest of the sequence. A window that drops
+old tokens would need llama.cpp's context shift, which removes the oldest
+cells and renumbers the remaining positions. In a one-off probe on two
+generated random-weight models (llama and LFM2 architectures), a shifted
+sequence did not give the same logits as a fresh run of only the kept
+tokens: on the llama model all 128 logits differed, by up to 0.058, and on
+the LFM2 model by up to 2.6e-7. A shifted context is therefore not a
+snapshot of a straight run, and Branchforge does not offer one. This was
+measured on the generated models only, not on a real model; no model with
+sliding-window attention was tried, and the probe is not part of the test
+suite.
+
 ## Capacity and errors
 
 The context has `max_states + 1` engine sequences: live states never hold more
@@ -128,7 +189,8 @@ than `max_states` distinct sequences, so one is always free for an advance.
 | token ID `>=` vocabulary | `InvalidToken` |
 | position plus token count `>` `context_tokens` | `PositionLimit` |
 | `fork` or `root_snapshot` with `max_states` states live | `ResourceExhausted`, nothing changes |
-| unified cache full during `advance` | `ResourceExhausted`, branch unchanged |
+| unified cache full during `advance` or `sample_and_advance` | `ResourceExhausted`, branch unchanged |
+| `sample_and_advance` with `max_tokens >= 1` at position 0 | `InvalidArgument`, branch unchanged |
 | model cannot be loaded, or invalid configuration | `InvalidArgument` from `create_llama_cpp_runtime` |
 | engine context cannot be created | `ResourceExhausted` from `create_llama_cpp_runtime` |
 | snapshot or branch from another runtime | `WrongRuntime` |
@@ -163,11 +225,16 @@ advance, the branch's boundary logits, token history and
 `engine_state_bytes` are unchanged; after an injected failure in an
 asynchronous advance its token history and `engine_state_bytes` are unchanged
 and no state slot is lost; in each case a retry matches the straight run.
+For `sample_and_advance` the same check compares generations with the
+one-token loop and a fresh one-token replay (see [Generation](#generation)),
+and covers stop tokens, Split and Clone streams, failures at every step,
+generations on four threads, and that every outcome releases its scratch
+sequence; these generation checks have run on the generated model only.
 
 The contract covers `unified_cache = false` only. With per-sequence caches
-every check above, the randomized lifecycle test (8 seeds × 80 operations) and
-the concurrent test were bit-identical on both models listed under
-Measurements.
+every advance check above, the randomized lifecycle test (8 seeds × 80
+operations) and the concurrent test were bit-identical on both real-model
+files listed under Measurements.
 
 **`unified_cache = true` is outside the contract and can return different
 logits.** The targeted checks above are bit-identical with it, but the
@@ -236,21 +303,49 @@ tokens.
 
 ## Measurements
 
-One run, Apple M2 Pro (10 cores), macOS 26.3.1, Apple Clang 17.0.0, CMake
-4.4.5, Release, llama.cpp `b12844`, the generated test model:
+One run on an Apple M2 Pro (10 cores), macOS 26.3.1, Apple Clang 17.0.0,
+CMake 4.5.1, llama.cpp `b12844`, the generated test model, with the current
+tests including generation:
 
-- A clean build of all targets with the option ON (llama.cpp from a local
-  checkout, 8 parallel jobs) took 60 s.
-- `branchforge_llama_cpp_tests`: all checks passed in 3.2 s under CTest. The
-  same test passed in a Debug build with address and undefined-behavior
-  sanitizers in 135 s.
-- Controls: largest absolute logit difference 0.35 for a different
-  continuation and 0.032 for a changed prefix token.
+- A clean Release build of all targets with the option ON (llama.cpp from a
+  local checkout, 8 parallel jobs) took 58 s.
+- `branchforge_llama_cpp_tests`: all checks passed in 3.5 s under CTest
+  (Release). In a Debug build with address and undefined-behavior
+  sanitizers (applied to llama.cpp's sources too) it passed in 280 s.
+
+From an earlier run on the same machine (Apple Clang 17.0.0, CMake 4.4.5),
+before generation was added: controls gave a largest absolute logit
+difference of 0.35 for a different continuation and 0.032 for a changed
+prefix token.
+
+### Generation timing
+
+One run on an Apple M2 Pro, Apple Clang 17. Two generated random-weight
+models (tiny; LFM2 and llama architectures), Release, one engine thread,
+per-sequence caches, a 16-token prefix, temperature 1, 64 generated tokens,
+median of 7 runs. `sample_and_advance` with `max_tokens` 64 is compared with
+the public loop of a zero-token `advance` and a one-token `advance` per
+token:
+
+| Model | `context_tokens` | `sample_and_advance` | Public loop |
+|---|---|---|---|
+| LFM2 | 256 | 11.0 ms | 18.0 ms |
+| LFM2 | 4096 | 10.6 ms | 26.7 ms |
+| llama | 256 | 10.6 ms | 18.2 ms |
+| llama | 4096 | 10.9 ms | 35.6 ms |
+
+The loop pays a sequence copy for every token, and with per-sequence caches
+that copy covers `context_tokens` cells per layer, so the gap grows with
+`context_tokens`. The generation itself pays one copy per call. These are
+tiny models whose per-token compute is small; the figures say nothing about
+generation speed with a real model, which was not measured.
+
+### Real models
 
 One further local run on the same machine with a real model,
 `LFM2-350M-Q8_0.gguf` (379,214,784 bytes, from the `LiquidAI/LFM2-350M-GGUF`
-repository; not distributed with Branchforge and not used in CI): the same
-test program ran for 43 s with a peak resident size of about 2.0 GB
+repository; not distributed with Branchforge and not used in CI), made before
+generation was added: the test program of that version ran for 43 s with a peak resident size of about 2.0 GB
 (`context_tokens` 1024, up to 7 engine sequences). Everything passed with
 per-sequence caches; with the unified cache the randomized lifecycle test
 failed as described under the numerical contract. Controls on this model:
@@ -265,8 +360,9 @@ everything passed with per-sequence caches, peak resident size about 2.7 GB;
 the unified-cache result is given under the numerical contract. Controls:
 14.5 for a different continuation and 3.4 for a changed prefix token.
 
-No performance measurement is made, and no performance advantage over
-llama.cpp's own sequence sharing is claimed.
+Apart from the generation timing above, no performance measurement is made,
+and no performance advantage over llama.cpp's own sequence sharing is
+claimed.
 
 ## Limits
 
@@ -279,7 +375,11 @@ llama.cpp's own sequence sharing is claimed.
   limit minus the scratch sequence).
 - CPU only. No GPU build is supported or tested.
 - Build tree only: no install, export or package configuration yet.
-- No sampler: `advance` consumes supplied token IDs only.
+- Generation is synchronous only and holds the engine lock for the whole
+  call. Every call copies the branch's sequence once.
+- No sliding-window component.
+- No real-model run with sampling: generation is tested only on the
+  generated model.
 - Tested in CI only with the generated random-weight LFM2 model, plus the two
   local LFM2-350M runs described above.
 - `unified_cache = true` is not bit-reproducible and can return visibly

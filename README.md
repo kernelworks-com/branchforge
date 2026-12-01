@@ -45,10 +45,12 @@ snapshot unchanged too. The recurrent values are deterministic toy-model state.
 |---|---|
 | `fork(snapshot)` | An independent mutable branch starting at a snapshot. |
 | `advance(branch, token_ids)` | Updated state and toy logits after consuming those exact token IDs. |
+| `sample_and_advance(branch, config)` | Tokens sampled from the branch's logits and fed to it, up to `max_tokens` or a stop token. |
 | `discard_or_keep(branch, Keep)` | An immutable snapshot you can fork again. |
 | `discard_or_keep(branch, Discard)` | A retired branch with no retained snapshot. |
 
-`advance` takes token IDs, not a number of tokens to generate. Check each returned
+`advance` takes token IDs, not a number of tokens to generate; to let the runtime
+choose tokens, use `sample_and_advance`. Check each returned
 `Result` before using its value. The [complete C++ example](examples/branch_explorer.cpp)
 shows error handling, branching, inspection, and cleanup. See the
 [API reference](docs/REFERENCE.md) for ownership and failure behavior, and the
@@ -57,6 +59,12 @@ shows error handling, branching, inspection, and cleanup. See the
 ## What works today
 
 - Independent branches over token history, recurrent state, position, and RNG state.
+- A synchronous sampler (greedy, temperature, top-k, top-p, stop tokens) with a
+  sampling stream per branch, chosen at fork. Its token choice is integer-based;
+  the same toy-model samples are checked on Linux x86-64 and arm64 and on macOS
+  arm64 ([details](docs/REFERENCE.md#sampling)).
+- An optional sliding-window component in the toy model
+  ([details](docs/REFERENCE.md#sliding-window)).
 - Shared history pages with copy-on-write, an eager-copy mode for comparison, and
   memory accounting through `memory_stats()`.
 - Immutable snapshots, checked branch handles, and stale-handle rejection.
@@ -66,8 +74,9 @@ shows error handling, branching, inspection, and cleanup. See the
   the branch back ([details](docs/REFERENCE.md#asynchronous-advance)).
 - An optional, experimental CPU-only [llama.cpp backend](docs/LLAMA_CPP.md), built from source and tested with a small random-weight model.
 
-A sampler, GPU backends, and validation with
-real models are future work. Branches do not merge, and application side effects are outside the
+Asynchronous sampling, GPU backends, and validation with
+real models are future work; the sliding window is not available on the llama.cpp
+backend. Branches do not merge, and application side effects are outside the
 snapshot. The [CPU benchmark](docs/BENCHMARKS.md) measures only the toy runtime's
 storage and lifecycle cost; no performance advantage is claimed for real models.
 
