@@ -11,22 +11,20 @@
 
 #include "branchforge/branchforge.hpp"
 
+#include "allocation_tracker.hpp"
 #include "backend.hpp"
 #include "sampler.hpp"
 #include "test_support.hpp"
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <iostream>
 #include <limits>
 #include <memory>
-#include <new>
 #include <optional>
 #include <set>
 #include <span>
@@ -35,34 +33,6 @@
 #include <thread>
 #include <utility>
 #include <vector>
-
-// The largest single allocation through operator new while tracking is on.
-// test_large_max_tokens uses it to show that a generation allowed about 2^32
-// tokens allocates for the tokens it feeds: an allocation sized by
-// max_tokens may succeed as untouched virtual memory, so success alone would
-// not reveal it.
-namespace {
-std::atomic<bool> g_track_allocations{false};
-std::atomic<std::size_t> g_largest_allocation{0};
-}  // namespace
-
-void* operator new(std::size_t size) {
-  if (g_track_allocations.load(std::memory_order_relaxed)) {
-    std::size_t largest = g_largest_allocation.load(std::memory_order_relaxed);
-    while (size > largest && !g_largest_allocation.compare_exchange_weak(
-                                 largest, size, std::memory_order_relaxed)) {
-    }
-  }
-  if (void* pointer = std::malloc(size == 0 ? 1 : size)) {
-    return pointer;
-  }
-  throw std::bad_alloc();
-}
-
-void operator delete(void* pointer) noexcept { std::free(pointer); }
-void operator delete(void* pointer, std::size_t) noexcept {
-  std::free(pointer);
-}
 
 namespace {
 
@@ -731,14 +701,15 @@ void test_large_max_tokens(StorageMode mode, std::size_t window) {
     require(expected.tokens.size() == 3 && expected.stop_token == probe[3],
             "small generation did not stop after three tokens");
     Branch large = take(runtime.fork(p, seeded(seed)), "large");
-    g_largest_allocation.store(0);
-    g_track_allocations.store(true);
+    // An allocation sized by max_tokens may succeed as untouched virtual
+    // memory, so the result alone would not reveal it; the tracker does.
+    branchforge_test::start_allocation_tracking();
     const SampleResult got = sample(
         runtime, large, sampling(1.0, max_tokens, 0, 1.0, stop), "large");
-    g_track_allocations.store(false);
-    require(g_largest_allocation.load() <= 64 * 1024,
+    const std::size_t largest = branchforge_test::stop_allocation_tracking();
+    require(largest <= 64 * 1024,
             "a generation that fed three tokens made an allocation of " +
-                std::to_string(g_largest_allocation.load()) + " bytes");
+                std::to_string(largest) + " bytes");
     require(same_sample(got, expected) &&
                 same_view(view(runtime, large), view(runtime, small)),
             "large max_tokens changed the generation");
