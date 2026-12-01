@@ -236,12 +236,20 @@ class LlamaBackend final : public detail::Backend {
 
   // Test-only replacement of the n-th chooser call of a generation by Fail.
   [[nodiscard]] bool inject_choice_failure(std::size_t call) const noexcept {
-    if (!test_hooks_) {
-      return false;
-    }
-    std::size_t armed = call;
-    return test_hooks_->fail_generation_at_choice.compare_exchange_strong(
-        armed, 0);
+    return test_hooks_ && fire(test_hooks_->fail_generation_at_choice, call);
+  }
+
+  // Test-only Cancelled result of a generation's checkpoint after `fed`
+  // tokens.
+  [[nodiscard]] bool inject_cancel(std::size_t fed) const noexcept {
+    return test_hooks_ &&
+           fire(test_hooks_->cancel_generation_after_tokens, fed);
+  }
+
+  static bool fire(std::atomic<std::size_t>& armed_at,
+                   std::size_t count) noexcept {
+    std::size_t expected = count;
+    return armed_at.compare_exchange_strong(expected, 0);
   }
 
   std::shared_ptr<Engine> engine_;
@@ -454,8 +462,11 @@ Result<AdvanceResult> LlamaBackend::sample_and_advance(
       }
       new_tokens->push_back(token);
       ++fed;
-      const detail::AdvanceCheck check =
+      detail::AdvanceCheck check =
           checkpoint ? checkpoint(fed) : detail::AdvanceCheck::Continue;
+      if (check == detail::AdvanceCheck::Continue && inject_cancel(fed)) {
+        check = detail::AdvanceCheck::Cancelled;
+      }
       if (check == detail::AdvanceCheck::InjectedFailure) {
         return reject(ErrorCode::ResourceExhausted,
                      "injected failure after " + std::to_string(fed) +

@@ -28,11 +28,13 @@
 #include <llama.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <future>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -1090,6 +1092,40 @@ Snapshot prefix_snapshot(const Runtime& runtime, const Tokens& prefix) {
   return keep(runtime, trunk);
 }
 
+// Requires that no engine sequence was lost, after the caller has released
+// every state of `runtime`: no engine state is left, every one of the
+// `max_states` slots can be filled with a state owning a sequence of its own,
+// and then advances and generations still find the one reserved scratch
+// sequence. A single leaked sequence id makes the second round fail.
+void require_all_sequences_free(const Runtime& runtime,
+                                std::uint32_t max_states,
+                                const std::string& context) {
+  require(runtime.memory_stats().engine_state_bytes == 0,
+          context + ": engine state left behind");
+  Snapshot root = take(runtime.root_snapshot(), context + ": root");
+  Branch first = take(runtime.fork(root), context + ": fork");
+  advance(runtime, first, Tokens{5}, context + ": first token");
+  const Snapshot kept = keep(runtime, first);
+  root.reset();
+  std::vector<Branch> branches;
+  for (std::uint32_t index = 1; index < max_states; ++index) {
+    branches.push_back(take(runtime.fork(kept), context + ": fill slots"));
+  }
+  require_error(runtime.fork(kept), ErrorCode::ResourceExhausted,
+                context + ": every slot must be in use");
+  for (std::size_t index = 0; index < branches.size(); ++index) {
+    advance(runtime, branches[index],
+            Tokens{static_cast<TokenId>(6 + index % (g_vocabulary - 6))},
+            context + ": own sequence");
+  }
+  for (auto& branch : branches) {
+    advance(runtime, branch, Tokens{7}, context + ": advance with all owned");
+    take(runtime.sample_and_advance(branch, sampling(0.0, 0, 1.0, 2)),
+         context + ": generation with all owned");
+  }
+  branches.clear();
+}
+
 void test_generation_matches_one_token_loop() {
   const Tokens prefix = make_tokens(201, 12);
   constexpr std::uint32_t kTokens = 16;
@@ -1391,21 +1427,28 @@ void test_generation_cache_exhaustion() {
   if (!g_unified) {
     return;
   }
-  Runtime runtime = make_runtime(4, 256);
-  const Snapshot root = take(runtime.root_snapshot(), "root");
+  constexpr std::uint32_t kMaxStates = 4;
+  Runtime runtime = make_runtime(kMaxStates, 256);
+  Snapshot root = take(runtime.root_snapshot(), "root");
   Branch filler = branch_with(runtime, root, {make_tokens(241, 200)});
   Branch branch = branch_with(runtime, root, {make_tokens(242, 20)});
   const StateView before = view_of(runtime, branch, "cache full");
   const Logits at_start = boundary(runtime, branch, "cache full");
   const MemoryStats stats_before = runtime.memory_stats();
-  require_error(runtime.sample_and_advance(branch, sampling(1.0, 0, 1.0, 100)),
-                ErrorCode::ResourceExhausted, "generation with the cache full");
-  require(same_view(view_of(runtime, branch, "cache full"), before),
-          "cache-full generation changed the branch");
-  require_same(boundary(runtime, branch, "cache full"), at_start,
-               "cache-full generation changed the logits");
-  require(same_stats(runtime.memory_stats(), stats_before),
-          "cache-full generation changed memory_stats");
+  // More failures than the engine has sequences: each must release its
+  // scratch sequence.
+  for (std::uint32_t repeat = 0; repeat < kMaxStates + 4; ++repeat) {
+    const std::string context =
+        "generation with the cache full, attempt " + std::to_string(repeat);
+    require_error(runtime.sample_and_advance(branch, sampling(1.0, 0, 1.0, 100)),
+                  ErrorCode::ResourceExhausted, context);
+    require(same_view(view_of(runtime, branch, context), before),
+            context + ": changed the branch");
+    require_same(boundary(runtime, branch, context), at_start,
+                 context + ": changed the logits");
+    require(same_stats(runtime.memory_stats(), stats_before),
+            context + ": changed memory_stats");
+  }
   // The cells of the failed generation were released: a 30-token one fits.
   const SampleResult small =
       take(runtime.sample_and_advance(branch, sampling(1.0, 0, 1.0, 30)),
@@ -1418,6 +1461,133 @@ void test_generation_cache_exhaustion() {
            "generation after cells were freed");
   require(big.tokens.size() == 100 && big.position == 150,
           "generation after cells were freed");
+  branch = Branch{};
+  root.reset();
+  require_all_sequences_free(runtime, kMaxStates, "after cache-full generations");
+}
+
+// Every way a generation can end, repeated more often than the engine has
+// sequences (max_states + 1): a scratch sequence that is not released, or a
+// replaced sequence that is not unreferenced, runs the engine out of ids.
+void test_generation_releases_scratch_sequences() {
+  constexpr std::uint32_t kMaxStates = 3;
+  constexpr std::uint32_t kRepeats = 2 * (kMaxStates + 1) + 1;
+  auto hooks = std::make_shared<TestHooks>();
+  auto adapter_hooks = std::make_shared<LlamaCppTestHooks>();
+  Runtime runtime = take(branchforge::detail::create_llama_cpp_runtime_with_hooks(
+                             config(kMaxStates), hooks, adapter_hooks),
+                         "runtime with hooks");
+  {
+    const Snapshot start = prefix_snapshot(runtime, make_tokens(261, 12));
+    Branch branch = take(runtime.fork(start, kClone), "branch");
+    const TokenId greedy =
+        [&] {
+          Branch probe = take(runtime.fork(start, kClone), "probe");
+          return take(runtime.sample_and_advance(probe, sampling(0.0, 0, 1.0, 1)),
+                      "probe")
+              .tokens.at(0);
+        }();
+    const StateView before = view_of(runtime, branch, "branch");
+    const Logits at_start = boundary(runtime, branch, "branch");
+    const MemoryStats stats_before = runtime.memory_stats();
+    const auto unchanged = [&](const std::string& context, std::uint64_t draws) {
+      const StateView view = view_of(runtime, branch, context);
+      require(same_model_view(view, before), context + ": branch moved");
+      require(view.sampling.draws == before.sampling.draws + draws,
+              context + ": unexpected draw count");
+      require_same(boundary(runtime, branch, context), at_start,
+                   context + ": boundary logits changed");
+      require(same_stats(runtime.memory_stats(), stats_before),
+              context + ": memory_stats changed");
+    };
+
+    // A stop at the first choice. Greedy choices do not depend on the
+    // stream, so every call stops on the same token.
+    std::uint64_t draws = 0;
+    for (std::uint32_t repeat = 0; repeat < kRepeats; ++repeat) {
+      const std::string context = "stop at first choice " + std::to_string(repeat);
+      const SampleResult stopped = take(
+          runtime.sample_and_advance(branch, sampling(0.0, 0, 1.0, 4, {greedy})),
+          context);
+      require(stopped.tokens.empty() && stopped.stop_token == greedy,
+              context + ": expected the stop token first");
+      unchanged(context, ++draws);
+    }
+    // max_tokens 0.
+    for (std::uint32_t repeat = 0; repeat < kRepeats; ++repeat) {
+      const std::string context = "max_tokens 0, " + std::to_string(repeat);
+      take(runtime.sample_and_advance(branch, sampling(1.0, 0, 1.0, 0)), context);
+      unchanged(context, draws);
+    }
+    // Chooser Fail before and after the first feed, an injected checkpoint
+    // failure, and a cancelled checkpoint.
+    for (std::uint32_t repeat = 0; repeat < kRepeats; ++repeat) {
+      const std::string suffix = " " + std::to_string(repeat);
+      adapter_hooks->fail_generation_at_choice.store(1 + repeat % 2);
+      require_error(runtime.sample_and_advance(branch, sampling(1.0, 0, 1.0, 3)),
+                    ErrorCode::InternalFailure, "chooser Fail" + suffix);
+      require(adapter_hooks->fail_generation_at_choice.load() == 0,
+              "chooser Fail" + suffix + ": not reached");
+      unchanged("chooser Fail" + suffix, draws);
+      hooks->fail_next_advance_after_tokens(1 + repeat % 2);
+      require_error(runtime.sample_and_advance(branch, sampling(1.0, 0, 1.0, 3)),
+                    ErrorCode::ResourceExhausted, "injected failure" + suffix);
+      unchanged("injected failure" + suffix, draws);
+      adapter_hooks->cancel_generation_after_tokens.store(1 + repeat % 2);
+      require_error(runtime.sample_and_advance(branch, sampling(1.0, 0, 1.0, 3)),
+                    ErrorCode::Cancelled, "cancelled" + suffix);
+      require(adapter_hooks->cancel_generation_after_tokens.load() == 0,
+              "cancelled" + suffix + ": not reached");
+      unchanged("cancelled" + suffix, draws);
+    }
+
+    // Successful generations, each replacing the branch's sequence, while a
+    // sibling keeps the snapshot's sequence shared. A replaced sequence that
+    // stays referenced keeps engine state alive and its id taken.
+    Branch sibling = take(runtime.fork(start), "sibling");
+    std::uint64_t position = before.position;
+    for (std::uint32_t repeat = 0; repeat < kRepeats; ++repeat) {
+      const std::string context = "generation " + std::to_string(repeat);
+      position = take(runtime.sample_and_advance(branch, sampling(1.0, 0, 1.0, 2)),
+                      context)
+                     .position;
+      require(position == before.position + 2 * (repeat + 1),
+              context + ": position");
+    }
+    require(same_model_view(view_of(runtime, sibling, "sibling"),
+                            take(runtime.inspect(start), "start")),
+            "sibling moved");
+  }
+  require_all_sequences_free(runtime, kMaxStates, "after repeated generations");
+}
+
+// max_tokens 0 does not use the engine: it completes while another branch's
+// advance holds the engine lock.
+void test_generation_of_zero_tokens_skips_the_engine() {
+  const Tokens prefix = make_tokens(271, 10);
+  const Tokens big = make_tokens(272, 600);
+  auto hooks = std::make_shared<TestHooks>();
+  Runtime runtime = make_hooked_runtime(hooks, 4);
+  const Snapshot root = take(runtime.root_snapshot(), "root");
+  Branch busy = branch_with(runtime, root, {prefix});
+  Branch idle = branch_with(runtime, root, {prefix});
+  const Logits at_idle = boundary(runtime, idle, "idle");
+  hooks->pause_next_async_after_tokens(512);
+  Operation operation = take(runtime.advance_async(busy, big), "paused advance");
+  hooks->wait_until_async_paused();
+  auto zero = std::async(std::launch::async, [&] {
+    return runtime.sample_and_advance(idle, sampling(1.0, 0, 1.0, 0));
+  });
+  const bool finished =
+      zero.wait_for(std::chrono::seconds(20)) == std::future_status::ready;
+  hooks->resume_async();
+  const auto result = zero.get();
+  take(operation.wait(), "paused advance");
+  require(finished, "max_tokens 0 waited for the engine");
+  const SampleResult value = take(result, "max_tokens 0");
+  require(value.position == prefix.size() && value.tokens.empty(),
+          "max_tokens 0 moved the branch");
+  require_same(value.logits, at_idle, "max_tokens 0 logits");
 }
 
 void test_generation_siblings_and_decisions() {
@@ -1675,6 +1845,8 @@ int main(int argc, char** argv) {
       test_generation_streams();
       test_generation_atomicity();
       test_generation_cache_exhaustion();
+      test_generation_releases_scratch_sequences();
+      test_generation_of_zero_tokens_skips_the_engine();
       test_generation_siblings_and_decisions();
       test_concurrent_generations();
     } catch (const std::exception& exception) {

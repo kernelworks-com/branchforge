@@ -17,6 +17,10 @@ struct LlamaCppTestHooks {
   // the runtime's chooser, as if the chooser had rejected the logits. The
   // value is reset to zero when it fires.
   std::atomic<std::size_t> fail_generation_at_choice{0};
+  // When nonzero, the checkpoint of the next generation that has fed this
+  // many tokens reports Cancelled (the synchronous runtime never cancels a
+  // generation itself). Reset to zero when it fires.
+  std::atomic<std::size_t> cancel_generation_after_tokens{0};
 };
 
 // create_llama_cpp_runtime with Config::test_hooks attached, so tests can
