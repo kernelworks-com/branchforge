@@ -19,6 +19,7 @@ struct RuntimeContext;
 namespace detail {
 struct RuntimeFactory;
 struct OperationRunner;
+struct OperationState;
 }  // namespace detail
 
 enum class ErrorCode {
@@ -31,8 +32,8 @@ enum class ErrorCode {
   PositionLimit,
   ResourceExhausted,
   InternalFailure,
-  // An asynchronous advance was cancelled before it committed. The branch is
-  // unchanged.
+  // An asynchronous advance or generation was cancelled before it committed.
+  // The branch, including its sampling stream, is unchanged.
   Cancelled,
 };
 
@@ -118,9 +119,12 @@ struct Config {
   // bytes; 0 means unlimited. An operation that would exceed it fails with
   // ResourceExhausted and leaves existing state unchanged.
   std::uint64_t max_live_state_bytes = 0;
-  // Number of worker threads that run Runtime::advance_async operations. Must
-  // be at least 1. The threads start on the first advance_async call, so a
-  // runtime that only uses synchronous calls starts none.
+  // Number of worker threads that run Runtime::advance_async and
+  // Runtime::sample_and_advance_async operations. Must be at least 1. The
+  // threads start on the first asynchronous call, so a runtime that only
+  // uses synchronous calls starts none. Operations start in submission
+  // order; a generation occupies its worker until it ends, so with one
+  // worker the operations queued behind a long generation wait for it.
   std::size_t async_worker_threads = 1;
   // Length of the reference model's sliding-window component, in tokens; 0
   // (the default) disables it and allocates nothing. With W > 0 every token
@@ -144,21 +148,26 @@ class TestHooks {
   void fail_next_keep();
   void force_next_branch_generation_for_testing(std::uint64_t generation);
 
-  // Pause points of advance_async operations. Each call arms one pause: the
-  // next asynchronous advance that reaches the point stops there, on its
-  // worker thread, until resume_async() is called or the operation is
-  // cancelled (cancel() wakes a paused operation, which then rolls back unless
-  // it has already committed). Synchronous advance never pauses here.
+  // Pause points of asynchronous operations (advance_async and
+  // sample_and_advance_async). Each call arms one pause: the next
+  // asynchronous operation that reaches the point stops there, on its worker
+  // thread, until resume_async() is called or the operation is cancelled
+  // (cancel() wakes a paused operation, which then rolls back unless it has
+  // already committed). Synchronous calls never pause here.
   //   before start: the worker has taken the operation; nothing is applied.
   //   after tokens: `token_count` tokens are applied to the private staged
-  //     state and nothing is published. The reference model passes every
-  //     token count; the llama.cpp backend passes the count at the end of
-  //     each engine chunk, and pauses while holding its engine lock, so other
-  //     engine calls wait until it resumes. A pause at the full token count
-  //     is the last point before the commit.
+  //     state and nothing is published. For an advance the reference model
+  //     passes every token count and the llama.cpp backend the count at the
+  //     end of each engine chunk. For a generation `token_count` is the
+  //     number of sampled tokens fed so far, and both backends pass every
+  //     count from 1: there is no pause before the first token, between a
+  //     choice and its feed, or after a stop token. The llama.cpp backend
+  //     pauses while holding its engine lock, so other engine calls wait
+  //     until it resumes. A pause at the last count is the last point before
+  //     the commit.
   //   after commit: the new state is published but the operation is not yet
   //     complete, so the branch still reports Busy. A cancel here is ignored.
-  // block_next_advance() also stops asynchronous advances, but neither
+  // block_next_advance() also stops asynchronous operations, but neither
   // cancel() nor Runtime destruction releases it; use these pauses instead.
   void pause_next_async_before_start();
   void pause_next_async_after_tokens(std::size_t token_count);
@@ -296,17 +305,22 @@ struct AdvanceResult {
   std::vector<float> logits;
 };
 
+// State of an asynchronous advance (Operation) or generation
+// (SampleOperation).
 enum class OperationStatus {
   // Submitted and waiting for a worker thread.
   Pending,
-  // A worker thread is applying the tokens.
+  // A worker thread is applying the tokens or generating.
   Running,
-  // The tokens were committed; wait() returns the AdvanceResult.
+  // The new state was committed; wait() returns the AdvanceResult or the
+  // SampleResult.
   Succeeded,
-  // The advance failed and the branch is unchanged; wait() returns the error.
+  // The operation failed and the branch, including its sampling stream, is
+  // unchanged; wait() returns the error.
   Failed,
-  // The advance was cancelled before it committed and the branch is
-  // unchanged; wait() returns ErrorCode::Cancelled.
+  // The operation was cancelled before it committed and the branch,
+  // including its sampling stream, is unchanged; wait() returns
+  // ErrorCode::Cancelled.
   Cancelled,
 };
 
@@ -351,12 +365,60 @@ class Operation {
   [[nodiscard]] Result<AdvanceResult> wait() const;
 
  private:
-  struct State;
   friend struct detail::OperationRunner;
 
-  explicit Operation(std::shared_ptr<State> state) : state_(std::move(state)) {}
+  explicit Operation(std::shared_ptr<detail::OperationState> state)
+      : state_(std::move(state)) {}
 
-  std::shared_ptr<State> state_;
+  std::shared_ptr<detail::OperationState> state_;
+};
+
+// Handle of one Runtime::sample_and_advance_async call, with the same rules
+// as Operation: move-only; the branch is Busy until the operation is final;
+// destroying the handle does not cancel the generation; the handle may
+// outlive its Runtime, whose destruction cancels the generation. wait()
+// returns the SampleResult. A cancelled or failed generation leaves the
+// branch's position, state, sampling stream (including its draw count) and
+// the live figures of memory_stats() as they were, so repeating it samples
+// the same tokens.
+class SampleOperation {
+ public:
+  SampleOperation() = default;
+  SampleOperation(const SampleOperation&) = delete;
+  SampleOperation& operator=(const SampleOperation&) = delete;
+  SampleOperation(SampleOperation&&) noexcept = default;
+  SampleOperation& operator=(SampleOperation&&) noexcept = default;
+  ~SampleOperation() = default;
+
+  // False for a default-constructed or moved-from handle.
+  [[nodiscard]] bool valid() const noexcept { return state_ != nullptr; }
+
+  // Current state. An empty handle reports Failed.
+  [[nodiscard]] OperationStatus status() const noexcept;
+
+  // Requests cancellation. A Pending generation is cancelled immediately; a
+  // Running one stops at its next cancellation check (before it starts, and
+  // after each sampled token is fed, but not after a stop token) and rolls
+  // the branch back. A request that arrives after the last check has no
+  // effect, and the generation reports success. Safe to call repeatedly,
+  // from any thread, on a finished or empty handle, and after the Runtime is
+  // destroyed.
+  void cancel() noexcept;
+
+  // Blocks until the generation has finished and returns its result: the
+  // SampleResult on success, otherwise the error (Cancelled for a cancelled
+  // generation). May be called any number of times and from several threads;
+  // every call returns the same result. An empty handle returns
+  // InvalidHandle at once.
+  [[nodiscard]] Result<SampleResult> wait() const;
+
+ private:
+  friend struct detail::OperationRunner;
+
+  explicit SampleOperation(std::shared_ptr<detail::OperationState> state)
+      : state_(std::move(state)) {}
+
+  std::shared_ptr<detail::OperationState> state_;
 };
 
 class Runtime;
@@ -449,11 +511,12 @@ class Runtime {
 
   // Moving a runtime moves its worker threads and outstanding operations
   // with it. Move-assigning over a runtime, or destroying it, first cancels
-  // its unfinished advance_async operations and joins its worker threads: a
-  // Pending operation is cancelled at once, a Running one at its next
-  // cancellation check, and one that has already committed completes. This
-  // waits for at most one token (reference model) or one engine chunk
-  // (llama.cpp backend) per running operation and never throws.
+  // its unfinished asynchronous operations (advances and generations) and
+  // joins its worker threads: a Pending operation is cancelled at once, a
+  // Running one at its next cancellation check, and one that has already
+  // committed completes. This waits for at most one token (reference model,
+  // and generations on the llama.cpp backend) or one engine chunk (advances
+  // on the llama.cpp backend) per running operation and never throws.
   Runtime(Runtime&&) noexcept = default;
   Runtime& operator=(Runtime&& other) noexcept;
   Runtime(const Runtime&) = delete;
@@ -529,6 +592,22 @@ class Runtime {
       Branch& branch,
       const SamplingConfig& config) const;
 
+  // Submits the same generation to the runtime's worker threads and returns
+  // at once. `config` is copied, so it need not outlive the call; if the copy
+  // cannot be allocated the call returns ResourceExhausted. Every check that
+  // sample_and_advance makes before sampling (handle, runtime, Busy,
+  // StaleHandle, InvalidArgument, InvalidToken, PositionLimit) is made here,
+  // on the copy, and reported as this call's error; errors found while
+  // generating (ResourceExhausted, InternalFailure, Cancelled) are reported
+  // by SampleOperation::wait. Returns ResourceExhausted if a worker thread
+  // cannot be started. On success the branch is Busy for every other call
+  // until the operation is final. A succeeded generation gives the same
+  // result, state and sampling stream as sample_and_advance; a cancelled or
+  // failed one changes nothing.
+  [[nodiscard]] Result<SampleOperation> sample_and_advance_async(
+      Branch& branch,
+      const SamplingConfig& config) const;
+
   // KEEP creates an immutable snapshot at the completed branch boundary and
   // consumes the branch. DISCARD invalidates the branch and returns no
   // snapshot. Both decisions are atomic with respect to branch mutation.
@@ -537,7 +616,8 @@ class Runtime {
       BranchDecision decision) const;
 
   // inspect(snapshot) works at any time. inspect(branch) returns Busy while an
-  // advance (synchronous or asynchronous) is outstanding on that branch.
+  // advance or generation (synchronous or asynchronous) is outstanding on
+  // that branch.
   [[nodiscard]] Result<StateView> inspect(const Snapshot& snapshot) const;
   [[nodiscard]] Result<StateView> inspect(const Branch& branch) const;
 

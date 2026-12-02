@@ -19,8 +19,10 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace branchforge {
@@ -422,11 +424,16 @@ void TestHooks::resume_async() {
 
 namespace detail {
 
-// Internal operations shared by Runtime, Operation, and the worker threads.
-// A friend of Branch, Operation, Runtime, and TestHooks.
+// The outcome of an asynchronous operation: an advance's or a generation's,
+// matching the kind of its job.
+using OperationResult =
+    std::variant<Result<AdvanceResult>, Result<SampleResult>>;
+
+// Internal operations shared by Runtime, the operation handles, and the
+// worker threads. A friend of Branch, Operation, SampleOperation, Runtime,
+// and TestHooks.
 struct OperationRunner {
   using Control = Branch::Control;
-  using OperationState = Operation::State;
 
   // Checks that `branch` can be advanced by `tokens` and marks it Advancing.
   // The caller must call finish() once the advance is over.
@@ -454,11 +461,13 @@ struct OperationRunner {
       Check&& check);
 
   // Runs a generation on a branch marked Advancing and publishes the fed
-  // tokens and the new sampling stream together on success; on failure the
-  // branch, including its stream, is unchanged.
+  // tokens and the new sampling stream together on success; on failure or
+  // cancellation the branch, including its stream, is unchanged.
+  // `operation` is null for a synchronous generation.
   static Result<SampleResult> execute_sample(RuntimeContext& context,
                                              Control& control,
-                                             const SamplingConfig& config);
+                                             const SamplingConfig& config,
+                                             OperationState* operation);
 
   // Applies `tokens` to a branch marked Advancing and publishes the new
   // boundary on success; on failure the branch state is unchanged.
@@ -472,10 +481,35 @@ struct OperationRunner {
   // was abandoned meanwhile.
   static void finish(RuntimeContext& context, Control& control) noexcept;
 
-  // Runtime::advance_async.
-  static Result<Operation> submit(const std::shared_ptr<RuntimeContext>& context,
-                                  const Branch& branch,
-                                  std::span<const TokenId> tokens);
+  // The checkpoint a backend calls after each token count of an advance or
+  // generation: failure injection, then the pause point and cancellation
+  // check of an asynchronous operation. Empty when neither applies. Holds
+  // `hooks` by reference.
+  static AdvanceCheckpoint backend_checkpoint(
+      const std::shared_ptr<TestHooks>& hooks,
+      OperationState* operation);
+
+  // The reference model's cancellation checkpoint after `applied` tokens:
+  // the pause point, then the cancellation check, which throws
+  // AdvanceCancelled. Does nothing for a synchronous call (null operation).
+  static void reference_checkpoint(OperationState* operation,
+                                   std::size_t applied);
+
+  // Runtime::advance_async (Handle Operation, `source` the token span) and
+  // Runtime::sample_and_advance_async (Handle SampleOperation, `source` the
+  // SamplingConfig): copies `source` into a new operation as its job, makes
+  // the synchronous call's checks on that copy, and queues the operation.
+  template <typename Handle, typename Source>
+  static Result<Handle> submit(const std::shared_ptr<RuntimeContext>& context,
+                               const Branch& branch,
+                               const Source& source);
+
+  // The handles' status(), cancel() and wait(); `operation` is null for an
+  // empty handle. wait<T> returns the operation's Result<T>.
+  static OperationStatus status(const OperationState* operation) noexcept;
+  static void cancel(OperationState* operation) noexcept;
+  template <typename T>
+  static Result<T> wait(OperationState* operation);
 
   // Worker-thread body of one operation.
   static void run(const std::shared_ptr<OperationState>& operation) noexcept;
@@ -488,9 +522,19 @@ struct OperationRunner {
   // paused it.
   static void request_cancel(OperationState& operation) noexcept;
 
-  // Makes the branch Ready, records the result, and wakes waiters.
+  // Makes the branch Ready, records the result, and wakes waiters. `result`
+  // is of the operation's job kind.
   static void complete(OperationState& operation,
-                       Result<AdvanceResult> result) noexcept;
+                       OperationResult result) noexcept;
+
+  // `error` as a result of the operation's job kind.
+  static OperationResult failure(const OperationState& operation,
+                                 Error error) noexcept;
+
+  // The Cancelled result of the operation's job kind; `when` completes the
+  // message.
+  static OperationResult cancelled(const OperationState& operation,
+                                   const char* when) noexcept;
 
   // Test pause point; returns at once unless a TestHooks pause is armed for
   // this point.
@@ -511,7 +555,7 @@ class AdvanceCancelled : public std::exception {
 // bounded by the number of live branches.
 class AsyncExecutor {
  public:
-  using OperationPtr = std::shared_ptr<OperationRunner::OperationState>;
+  using OperationPtr = std::shared_ptr<OperationState>;
 
   explicit AsyncExecutor(std::size_t thread_count)
       : thread_count_(thread_count) {}
@@ -694,11 +738,21 @@ struct Branch::Control {
   Snapshot::State state;
 };
 
-struct Operation::State {
+// The shared state of one asynchronous operation, behind an Operation or a
+// SampleOperation handle.
+struct detail::OperationState {
+  // The job's alternative index of an advance and of a generation; the
+  // result has the same index.
+  static constexpr std::size_t kAdvance = 0;
+  static constexpr std::size_t kGenerate = 1;
+
   // Reset when the operation completes.
   std::shared_ptr<detail::OperationRunner::Control> control;
   std::shared_ptr<TestHooks> hooks;
-  std::vector<TokenId> tokens;
+  // The operation's own copy of the tokens to apply or of the sampling
+  // configuration. Its buffers are released when the operation completes;
+  // its alternative is kept.
+  std::variant<std::vector<TokenId>, SamplingConfig> job;
   std::atomic<bool> cancel_requested{false};
   std::atomic<OperationStatus> status{OperationStatus::Pending};
 
@@ -708,7 +762,8 @@ struct Operation::State {
   // completes it before any worker took it; whichever comes first.
   bool claimed = false;
   bool done = false;
-  std::optional<Result<AdvanceResult>> result;
+  // Set once, by complete(), with the alternative index of `job`.
+  std::optional<detail::OperationResult> result;
 };
 
 const char* to_string(ErrorCode code) noexcept {
@@ -1652,8 +1707,11 @@ Result<Branch> Runtime::fork(const Snapshot& snapshot,
 
 namespace {
 
-Error cancelled_error(const char* when) noexcept {
-  return make_error(ErrorCode::Cancelled, "advance cancelled ", when);
+// The error of an advance or a generation cancelled `when`.
+Error cancelled_error(bool generation, const char* when) noexcept {
+  return make_error(ErrorCode::Cancelled,
+                    generation ? "generation cancelled " : "advance cancelled ",
+                    when);
 }
 
 }  // namespace
@@ -1799,6 +1857,37 @@ void detail::OperationRunner::finish(RuntimeContext& context,
   }
 }
 
+detail::AdvanceCheckpoint detail::OperationRunner::backend_checkpoint(
+    const std::shared_ptr<TestHooks>& hooks,
+    OperationState* operation) {
+  if (!hooks && operation == nullptr) {
+    return {};
+  }
+  return [&hooks, operation](std::size_t token_count) {
+    if (hooks && hooks->fail_after_token_count(token_count)) {
+      return AdvanceCheck::InjectedFailure;
+    }
+    if (operation != nullptr) {
+      pause(*operation, AsyncPoint::AfterTokens, token_count);
+      if (operation->cancel_requested.load(std::memory_order_acquire)) {
+        return AdvanceCheck::Cancelled;
+      }
+    }
+    return AdvanceCheck::Continue;
+  };
+}
+
+void detail::OperationRunner::reference_checkpoint(OperationState* operation,
+                                                   std::size_t applied) {
+  if (operation == nullptr) {
+    return;
+  }
+  pause(*operation, AsyncPoint::AfterTokens, applied);
+  if (operation->cancel_requested.load(std::memory_order_acquire)) {
+    throw AdvanceCancelled();
+  }
+}
+
 Result<AdvanceResult> detail::OperationRunner::execute(
     RuntimeContext& context,
     Control& control,
@@ -1817,21 +1906,7 @@ Result<AdvanceResult> detail::OperationRunner::execute(
     if (context.backend) {
       // The backend stages the new state itself and changes the branch only
       // on success; see Backend::advance.
-      AdvanceCheckpoint checkpoint;
-      if (hooks || operation != nullptr) {
-        checkpoint = [&hooks, operation](std::size_t token_count) {
-          if (hooks && hooks->fail_after_token_count(token_count)) {
-            return AdvanceCheck::InjectedFailure;
-          }
-          if (operation != nullptr) {
-            pause(*operation, AsyncPoint::AfterTokens, token_count);
-            if (operation->cancel_requested.load(std::memory_order_acquire)) {
-              return AdvanceCheck::Cancelled;
-            }
-          }
-          return AdvanceCheck::Continue;
-        };
-      }
+      const AdvanceCheckpoint checkpoint = backend_checkpoint(hooks, operation);
       auto result =
           context.backend->advance(*control.state.backend, token_ids, checkpoint);
       if (result) {
@@ -1856,19 +1931,14 @@ Result<AdvanceResult> detail::OperationRunner::execute(
       if (hooks && hooks->fail_after_token_count(stage.applied())) {
         throw std::bad_alloc();
       }
-      if (operation != nullptr) {
-        pause(*operation, AsyncPoint::AfterTokens, stage.applied());
-        if (operation->cancel_requested.load(std::memory_order_acquire)) {
-          throw AdvanceCancelled();
-        }
-      }
+      reference_checkpoint(operation, stage.applied());
     }
     AdvanceResult result{stage.position(), stage.logits()};
     // Nothing below can fail or be cancelled.
     stage.commit();
     return result;
   } catch (const AdvanceCancelled&) {
-    return cancelled_error("before it committed");
+    return cancelled_error(false, "before it committed");
   } catch (const BudgetExhausted&) {
     return make_error(ErrorCode::ResourceExhausted,
                       "memory budget exceeded by the advanced branch state");
@@ -1978,10 +2048,12 @@ class Generation {
 Result<SampleResult> detail::OperationRunner::execute_sample(
     RuntimeContext& context,
     Control& control,
-    const SamplingConfig& config) {
+    const SamplingConfig& config,
+    OperationState* operation) {
   // Like execute(): every change is staged and published at once, so a
-  // failure at any point leaves the branch, including its sampling stream,
-  // at its prior boundary.
+  // failure or cancellation at any point leaves the branch, including its
+  // sampling stream, at its prior boundary. The draws of the choices made
+  // so far live only in the Generation's private copy of the stream.
   const auto& hooks = context.config.test_hooks;
   const std::size_t max_tokens = config.max_tokens;
   try {
@@ -1991,14 +2063,9 @@ Result<SampleResult> detail::OperationRunner::execute_sample(
     Generation generation(config, control.state.sampling,
                           context.config.vocabulary_size);
     if (context.backend) {
-      AdvanceCheckpoint checkpoint;
-      if (hooks) {
-        checkpoint = [&hooks](std::size_t token_count) {
-          return hooks->fail_after_token_count(token_count)
-                     ? AdvanceCheck::InjectedFailure
-                     : AdvanceCheck::Continue;
-        };
-      }
+      // The backend calls the checkpoint after each fed token, with the
+      // number fed so far, and never after a Stop choice.
+      const AdvanceCheckpoint checkpoint = backend_checkpoint(hooks, operation);
       const TokenChooser chooser =
           [&generation](std::span<const float> logits) noexcept {
             return generation.choose(logits);
@@ -2020,7 +2087,9 @@ Result<SampleResult> detail::OperationRunner::execute_sample(
       return result;
     }
     // Reference model: choose from the staged logits, feed the token, and
-    // run the same failure-injection check as advance after each token.
+    // run the same failure-injection and cancellation checks as advance
+    // after each fed token. There is no check after a Stop choice: the check
+    // after the last fed token (or before start) is the last one.
     ReferenceStage stage(context, control.state, max_tokens);
     std::vector<float> logits = stage.logits();
     while (stage.applied() < max_tokens) {
@@ -2035,14 +2104,17 @@ Result<SampleResult> detail::OperationRunner::execute_sample(
       if (hooks && hooks->fail_after_token_count(stage.applied())) {
         throw std::bad_alloc();
       }
+      reference_checkpoint(operation, stage.applied());
       logits = stage.logits();
     }
     SampleResult result = generation.result(stage.position(), std::move(logits));
-    // Nothing below can fail: the fed tokens and the draws they used are
-    // published together.
+    // Nothing below can fail or be cancelled: the fed tokens and the draws
+    // they used are published together.
     stage.commit();
     control.state.sampling = generation.stream();
     return result;
+  } catch (const AdvanceCancelled&) {
+    return cancelled_error(true, "before it committed");
   } catch (const BudgetExhausted&) {
     return make_error(ErrorCode::ResourceExhausted,
                       "memory budget exceeded by the advanced branch state");
@@ -2098,8 +2170,25 @@ void detail::OperationRunner::request_cancel(
   }
 }
 
+detail::OperationResult detail::OperationRunner::failure(
+    const OperationState& operation, Error error) noexcept {
+  if (operation.job.index() == OperationState::kGenerate) {
+    return OperationResult(std::in_place_index<OperationState::kGenerate>,
+                           std::move(error));
+  }
+  return OperationResult(std::in_place_index<OperationState::kAdvance>,
+                         std::move(error));
+}
+
+detail::OperationResult detail::OperationRunner::cancelled(
+    const OperationState& operation, const char* when) noexcept {
+  return failure(operation,
+                 cancelled_error(
+                     operation.job.index() == OperationState::kGenerate, when));
+}
+
 void detail::OperationRunner::complete(OperationState& operation,
-                                       Result<AdvanceResult> result) noexcept {
+                                       OperationResult result) noexcept {
   std::shared_ptr<Control> control;
   {
     std::lock_guard lock(operation.mutex);
@@ -2110,17 +2199,23 @@ void detail::OperationRunner::complete(OperationState& operation,
   if (control) {
     finish(*control->context, *control);
   }
-  OperationStatus status = OperationStatus::Succeeded;
-  if (!result) {
-    status = result.error().code == ErrorCode::Cancelled
-                 ? OperationStatus::Cancelled
-                 : OperationStatus::Failed;
-  }
+  const OperationStatus status = std::visit(
+      [](const auto& outcome) noexcept {
+        if (outcome) {
+          return OperationStatus::Succeeded;
+        }
+        return outcome.error().code == ErrorCode::Cancelled
+                   ? OperationStatus::Cancelled
+                   : OperationStatus::Failed;
+      },
+      result);
   {
     std::lock_guard lock(operation.mutex);
     operation.result.emplace(std::move(result));
     operation.done = true;
-    operation.tokens = std::vector<TokenId>{};
+    // Release the job's buffers; keep its alternative.
+    std::visit([](auto& job) noexcept { job = std::decay_t<decltype(job)>{}; },
+               operation.job);
     operation.status.store(status, std::memory_order_release);
   }
   operation.done_condition.notify_all();
@@ -2135,7 +2230,7 @@ bool detail::OperationRunner::cancel_pending(
     }
     operation.claimed = true;
   }
-  complete(operation, cancelled_error("before it started"));
+  complete(operation, cancelled(operation, "before it started"));
   return true;
 }
 
@@ -2152,19 +2247,34 @@ void detail::OperationRunner::run(
                             std::memory_order_release);
     control = operation->control;
   }
-  std::optional<Result<AdvanceResult>> result;
+  std::optional<OperationResult> result;
   pause(*operation, AsyncPoint::BeforeStart, 0);
   if (operation->cancel_requested.load(std::memory_order_acquire)) {
-    result.emplace(cancelled_error("before it started"));
+    result.emplace(cancelled(*operation, "before it started"));
   } else {
+    // Only this thread reads the job until complete() releases it.
     try {
-      result.emplace(execute(*control->context, *control, operation->tokens,
-                             operation.get()));
+      if (auto* tokens = std::get_if<OperationState::kAdvance>(&operation->job)) {
+        result.emplace(std::in_place_index<OperationState::kAdvance>,
+                       execute(*control->context, *control, *tokens,
+                               operation.get()));
+      } else {
+        result.emplace(
+            std::in_place_index<OperationState::kGenerate>,
+            execute_sample(*control->context, *control,
+                           std::get<OperationState::kGenerate>(operation->job),
+                           operation.get()));
+      }
     } catch (...) {
-      // execute reports every failure as an error; this is defensive.
-      result.emplace(make_error(ErrorCode::InternalFailure, "advance failed"));
+      // execute and execute_sample report every failure as an error; this
+      // is defensive.
+      result.emplace(failure(*operation, make_error(ErrorCode::InternalFailure,
+                                                    "operation failed")));
     }
-    if (*result) {
+    const bool committed = std::visit(
+        [](const auto& outcome) noexcept { return outcome.has_value(); },
+        *result);
+    if (committed) {
       // Committed: a cancel from here on has no effect.
       pause(*operation, AsyncPoint::AfterCommit, 0);
     }
@@ -2194,8 +2304,8 @@ Result<SampleResult> Runtime::sample_and_advance(
     return copy_error(begun.error());
   }
   const auto control = std::move(begun).value();
-  auto result =
-      detail::OperationRunner::execute_sample(*context_, *control, config);
+  auto result = detail::OperationRunner::execute_sample(*context_, *control,
+                                                        config, nullptr);
   detail::OperationRunner::finish(*context_, *control);
   return result;
 }
@@ -2203,26 +2313,55 @@ Result<SampleResult> Runtime::sample_and_advance(
 Result<Operation> Runtime::advance_async(
     Branch& branch,
     std::span<const TokenId> token_ids) const {
-  return detail::OperationRunner::submit(context_, branch, token_ids);
+  return detail::OperationRunner::submit<Operation>(context_, branch,
+                                                    token_ids);
 }
 
-Result<Operation> detail::OperationRunner::submit(
+Result<SampleOperation> Runtime::sample_and_advance_async(
+    Branch& branch,
+    const SamplingConfig& config) const {
+  return detail::OperationRunner::submit<SampleOperation>(context_, branch,
+                                                          config);
+}
+
+template <typename Handle, typename Source>
+Result<Handle> detail::OperationRunner::submit(
     const std::shared_ptr<RuntimeContext>& context,
     const Branch& branch,
-    std::span<const TokenId> token_ids) {
+    const Source& source) {
+  constexpr bool kGeneration = std::is_same_v<Handle, SampleOperation>;
+  static_assert(kGeneration ? std::is_same_v<Source, SamplingConfig>
+                            : std::is_same_v<Handle, Operation> &&
+                                  std::is_same_v<Source,
+                                                 std::span<const TokenId>>);
   if (!context) {
     return make_error(ErrorCode::InvalidHandle, "runtime is not initialized");
   }
   std::shared_ptr<OperationState> operation;
   try {
     operation = std::make_shared<OperationState>();
-    operation->tokens.assign(token_ids.begin(), token_ids.end());
+    // The operation's own copy of the job: everything below, the checks
+    // included, reads only the copy.
+    if constexpr (kGeneration) {
+      operation->job.template emplace<OperationState::kGenerate>(source);
+    } else {
+      operation->job.template emplace<OperationState::kAdvance>(source.begin(),
+                                                                source.end());
+    }
     operation->hooks = context->config.test_hooks;
   } catch (const std::bad_alloc&) {
     return make_error(ErrorCode::ResourceExhausted,
                       "unable to allocate the asynchronous operation");
   }
-  auto begun = begin(context, branch, operation->tokens);
+  auto begun = [&] {
+    if constexpr (kGeneration) {
+      return begin_sample(context, branch,
+                          std::get<OperationState::kGenerate>(operation->job));
+    } else {
+      return begin(context, branch,
+                   std::get<OperationState::kAdvance>(operation->job));
+    }
+  }();
   if (!begun) {
     return copy_error(begun.error());
   }
@@ -2245,36 +2384,69 @@ Result<Operation> detail::OperationRunner::submit(
     finish(*context, *operation->control);
     return std::move(*failure);
   }
-  return Operation(std::move(operation));
+  return Handle(std::move(operation));
 }
 
-OperationStatus Operation::status() const noexcept {
-  if (!state_) {
+OperationStatus detail::OperationRunner::status(
+    const OperationState* operation) noexcept {
+  if (operation == nullptr) {
     return OperationStatus::Failed;
   }
-  return state_->status.load(std::memory_order_acquire);
+  return operation->status.load(std::memory_order_acquire);
 }
 
-void Operation::cancel() noexcept {
-  if (!state_) {
+void detail::OperationRunner::cancel(OperationState* operation) noexcept {
+  if (operation == nullptr) {
     return;
   }
-  detail::OperationRunner::request_cancel(*state_);
-  detail::OperationRunner::cancel_pending(*state_);
+  request_cancel(*operation);
+  cancel_pending(*operation);
 }
 
-Result<AdvanceResult> Operation::wait() const {
-  if (!state_) {
+template <typename T>
+Result<T> detail::OperationRunner::wait(OperationState* operation) {
+  if (operation == nullptr) {
     return make_error(ErrorCode::InvalidHandle, "operation handle is empty");
   }
-  std::unique_lock lock(state_->mutex);
-  state_->done_condition.wait(lock, [this] { return state_->done; });
+  std::unique_lock lock(operation->mutex);
+  operation->done_condition.wait(lock, [operation] { return operation->done; });
+  const auto* result = std::get_if<Result<T>>(&*operation->result);
+  if (result == nullptr) {
+    // complete() always stores the job's kind, and each handle type is made
+    // only for its own kind.
+    return make_error(ErrorCode::InternalFailure,
+                      "operation result has the wrong kind");
+  }
   try {
-    return *state_->result;
+    return *result;
   } catch (const std::bad_alloc&) {
     return make_error(ErrorCode::ResourceExhausted,
                       "unable to copy the operation result");
   }
+}
+
+OperationStatus Operation::status() const noexcept {
+  return detail::OperationRunner::status(state_.get());
+}
+
+void Operation::cancel() noexcept {
+  detail::OperationRunner::cancel(state_.get());
+}
+
+Result<AdvanceResult> Operation::wait() const {
+  return detail::OperationRunner::wait<AdvanceResult>(state_.get());
+}
+
+OperationStatus SampleOperation::status() const noexcept {
+  return detail::OperationRunner::status(state_.get());
+}
+
+void SampleOperation::cancel() noexcept {
+  detail::OperationRunner::cancel(state_.get());
+}
+
+Result<SampleResult> SampleOperation::wait() const {
+  return detail::OperationRunner::wait<SampleResult>(state_.get());
 }
 
 Result<std::optional<Snapshot>> Runtime::discard_or_keep(
