@@ -557,6 +557,72 @@ void sweep_async(const Config& base) {
             << " failure points in advance_async\n";
 }
 
+// sample_and_advance_async: allocations of the submitting call (including
+// the copy of the configuration, whose failure must be reported, not
+// thrown) and of the worker thread, held as in sweep_async.
+void sweep_sample_async(const Config& base) {
+  Config config = base;
+  config.test_hooks = std::make_shared<TestHooks>();
+  SamplingConfig sampling;
+  sampling.temperature = 0.9;
+  sampling.top_k = 11;
+  sampling.top_p = 0.93;
+  sampling.max_tokens = 9;
+  sampling.stop_tokens = {5, 17};
+  std::size_t points = 0;
+  for (const bool shared_branch : {true, false}) {
+    const std::string name = shared_branch ? " b" : " a";
+    points += sweep(
+        "sample_and_advance_async submit" + name, config,
+        [&sampling, shared_branch](World& world) -> Result<std::string> {
+          Branch& branch = shared_branch ? world.b : world.a;
+          TestHooks& hooks = *world.runtime.config().test_hooks;
+          hooks.pause_next_async_before_start();
+          auto operation = armed(
+              [&] { return world.runtime.sample_and_advance_async(branch, sampling); });
+          if (!operation) {
+            return operation.error();
+          }
+          hooks.wait_until_async_paused();
+          hooks.resume_async();
+          auto result = operation.value().wait();
+          if (!result) {
+            return result.error();
+          }
+          return sample_digest(result.value());
+        });
+    points += sweep(
+        "sample_and_advance_async worker" + name, config,
+        [&sampling, shared_branch](World& world) -> Result<std::string> {
+          Branch& branch = shared_branch ? world.b : world.a;
+          TestHooks& hooks = *world.runtime.config().test_hooks;
+          hooks.pause_next_async_before_start();
+          auto operation =
+              world.runtime.sample_and_advance_async(branch, sampling).value();
+          hooks.wait_until_async_paused();
+          armed([&] {
+            hooks.resume_async();
+            // Spin without allocating until the worker is done.
+            for (;;) {
+              const auto status = operation.status();
+              if (status != branchforge::OperationStatus::Pending &&
+                  status != branchforge::OperationStatus::Running) {
+                return status;
+              }
+            }
+          });
+          auto result = operation.wait();
+          if (!result) {
+            return result.error();
+          }
+          return sample_digest(result.value());
+        });
+  }
+  std::cout << "  " << (config.storage_mode == StorageMode::Shared ? "shared" : "eager")
+            << " window " << config.window_tokens << ": " << points
+            << " failure points in sample_and_advance_async\n";
+}
+
 // Operation::wait copies the stored result; when the copy cannot be
 // allocated it reports ResourceExhausted and a later wait() succeeds.
 void test_wait_copy_failure() {
@@ -666,6 +732,29 @@ void sweep_rejections(const Config& config) {
         return error_of(armed(
             [&] { return world.runtime.sample_and_advance(world.a, sampling); }));
       });
+  // The configuration is copied before it is checked.
+  points += sweep_rejection(
+      "sample_and_advance_async bad temperature", config,
+      ErrorCode::InvalidArgument,
+      [](World& world) {
+        SamplingConfig sampling;
+        sampling.temperature = -1.0;
+        sampling.stop_tokens = {1, 2};
+        return error_of(armed([&] {
+          return world.runtime.sample_and_advance_async(world.a, sampling);
+        }));
+      },
+      true);
+  points += sweep_rejection(
+      "sample_and_advance_async stale", config, ErrorCode::StaleHandle,
+      [](World& world) {
+        SamplingConfig sampling;
+        sampling.stop_tokens = {1, 2};
+        return error_of(armed([&] {
+          return world.runtime.sample_and_advance_async(world.stale, sampling);
+        }));
+      },
+      true);
   points += sweep_rejection("fork wrong runtime", config,
                             ErrorCode::WrongRuntime, [](World& world) {
                               return error_of(armed([&] {
@@ -882,6 +971,9 @@ int main() {
       passed = run("synchronous calls", [&] { sweep_public_calls(config); }) &&
                passed;
       passed = run("advance_async", [&] { sweep_async(config); }) && passed;
+      passed = run("sample_and_advance_async",
+                   [&] { sweep_sample_async(config); }) &&
+               passed;
       passed = run("rejected calls", [&] { sweep_rejections(config); }) &&
                passed;
     }
