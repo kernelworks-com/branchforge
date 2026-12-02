@@ -940,10 +940,11 @@ int main() {
     return 1;
   }
   bool passed = run("oversized configuration", test_oversized_config);
-  // Everything below injects allocation failures: two single checks and three
-  // sweeps for each of four configurations.
+  // Everything below injects allocation failures: two single checks and four
+  // sweeps (synchronous calls, advance_async, sample_and_advance_async,
+  // rejected calls) for each of four configurations.
   if (!g_tracking_available) {
-    g_tracking_skipped += 2 + 3 * 4;
+    g_tracking_skipped += 2 + 4 * 4;
     if (!passed) {
       return 1;
     }

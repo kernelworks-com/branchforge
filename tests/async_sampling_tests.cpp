@@ -820,12 +820,21 @@ void test_submission_errors() {
   }
 }
 
+// Whether allocation_tracker.cpp can fail allocations (set in main), and how
+// many checks were skipped because it cannot (a ThreadSanitizer build).
+bool g_tracking_available = true;
+std::size_t g_tracking_skipped = 0;
+
 // The configuration is copied inside the call, so an allocation failure of
 // the copy is returned as ResourceExhausted rather than thrown, and leaves
 // the branch Ready.
 void test_config_copy_allocation_failure() {
   const std::string context = where() + " config copy allocation failure";
   step(context);
+  if (!g_tracking_available) {
+    ++g_tracking_skipped;
+    return;
+  }
   Runtime runtime = make_runtime();
   Branch branch = seeded_branch(runtime, 15);
   SamplingConfig config;
@@ -1363,7 +1372,18 @@ void run_suite() {
 }  // namespace
 
 int main() {
-  Watchdog watchdog(std::chrono::seconds(60));
+  // Before the watchdog thread starts: the probe needs no other thread to
+  // allocate.
+  g_tracking_available = branchforge_test::allocation_tracking_available();
+  if (!g_tracking_available && !branchforge_test::kThreadSanitizerBuild) {
+    std::cerr << "branchforge_async_sampling_tests: allocation tracking does "
+                 "not work in a build without ThreadSanitizer\n";
+    return 1;
+  }
+  // ThreadSanitizer slows every step several times over, more on a small CI
+  // runner; the limit is for a step that makes no progress at all.
+  Watchdog watchdog(std::chrono::seconds(
+      branchforge_test::kThreadSanitizerBuild ? 240 : 60));
   g_watchdog = &watchdog;
   int status = 0;
   try {
@@ -1389,7 +1409,14 @@ int main() {
   }
   g_watchdog = nullptr;
   if (status == 0) {
-    std::cout << "branchforge_async_sampling_tests: all checks passed\n";
+    if (!g_tracking_available) {
+      std::cout << "branchforge_async_sampling_tests: allocation tracking is "
+                   "not available in this build; skipped "
+                << g_tracking_skipped
+                << " checks (allocation failure of the configuration copy)\n";
+    }
+    std::cout << "branchforge_async_sampling_tests: all "
+              << (g_tracking_available ? "" : "other ") << "checks passed\n";
   }
   return status;
 }

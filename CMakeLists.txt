@@ -87,9 +87,10 @@ if(BUILD_TESTING)
   add_test(NAME branchforge_async_sampling_tests COMMAND branchforge_async_sampling_tests)
 
   # A missing pause point or cancellation check makes these tests wait
-  # forever rather than fail; the timeout turns that into a failure.
+  # forever rather than fail; the timeout turns that into a failure. The
+  # property replaces ctest --timeout, so it matches the 300 s of the CI jobs.
   set_tests_properties(branchforge_async_sampling_tests branchforge_async_tests
-    branchforge_allocation_failure_tests PROPERTIES TIMEOUT 600)
+    branchforge_allocation_failure_tests PROPERTIES TIMEOUT 300)
 endif()
 
 install(TARGETS branchforge
