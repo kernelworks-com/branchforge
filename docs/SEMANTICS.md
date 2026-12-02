@@ -4,7 +4,9 @@ This page states what the CPU reference runtime does today, as implemented in
 [`src/branchforge.cpp`](../src/branchforge.cpp). Every row names the test that
 demonstrates it: synchronous behavior in
 [`tests/runtime_tests.cpp`](../tests/runtime_tests.cpp), asynchronous
-operations in [`tests/async_tests.cpp`](../tests/async_tests.cpp), sampling
+operations in [`tests/async_tests.cpp`](../tests/async_tests.cpp),
+asynchronous generations in
+[`tests/async_sampling_tests.cpp`](../tests/async_sampling_tests.cpp), sampling
 and fork stream modes in [`tests/sampler_tests.cpp`](../tests/sampler_tests.cpp),
 allocation failure and size limits in
 [`tests/allocation_failure_tests.cpp`](../tests/allocation_failure_tests.cpp). Rows marked
@@ -18,8 +20,9 @@ is in use, `advance` and `sample_and_advance` when the unified cache is full),
 rejects `sample_and_advance` with `max_tokens >= 1` at position 0 with
 `InvalidArgument` because no logits exist there, and reports position, token
 history and sampling stream only; see [the llama.cpp backend page](LLAMA_CPP.md). Its
-asynchronous operations check for cancellation at engine-chunk boundaries
-rather than after every token.
+asynchronous advances check for cancellation at engine-chunk boundaries
+rather than after every token; its asynchronous generations check after
+every fed token, as the reference model does.
 
 ## States
 
@@ -28,7 +31,7 @@ A branch's runtime-side record is in exactly one state:
 | State | Meaning |
 |---|---|
 | Ready | At a completed token boundary; may be advanced, inspected, kept or discarded. |
-| Advancing | An advance holds the branch: a synchronous `advance` or `sample_and_advance` call, or an `advance_async` operation from submission until it finishes (Pending or Running). Internal only: other calls on the branch see `Busy`. |
+| Advancing | An advance holds the branch: a synchronous `advance` or `sample_and_advance` call, or an `advance_async` or `sample_and_advance_async` operation from submission until it finishes (Pending or Running). Internal only: other calls on the branch see `Busy`. |
 | Kept | Finalized by KEEP. Its state was published as a snapshot and the branch storage cleared. |
 | Discarded | Finalized by DISCARD, by destroying the handle, or by move-assigning over it. |
 
@@ -41,29 +44,32 @@ may reuse the slot with a higher generation, so the old handle stays stale.
 A `Snapshot` is *valid* or *empty* (default-constructed or after `reset()`).
 A valid snapshot is immutable. Copies share the same immutable state and id.
 
-`Snapshot`, `Branch` and `Operation` handles may outlive their `Runtime`.
+`Snapshot`, `Branch`, `Operation` and `SampleOperation` handles may outlive
+their `Runtime`.
 Destroying, resetting, copying, moving or assigning over such a handle
 afterwards is safe, including assignment through `Result` and
 `std::optional` and assignment of a handle of another runtime; the last
 handle frees the destroyed runtime's remaining storage
 (`test_snapshot_outlives_runtime`, `test_branch_outlives_runtime`,
-`test_operation_outlives_runtime`). Such a handle cannot be used with any
+`test_operation_outlives_runtime`; `test_runtime_destruction_and_moves` in
+`tests/async_sampling_tests.cpp`). Such a handle cannot be used with any
 other runtime (`WrongRuntime`).
 
-An `Operation` returned by `advance_async` reports one of these
-`OperationStatus` values:
+An `Operation` returned by `advance_async` and a `SampleOperation` returned
+by `sample_and_advance_async` report one of these `OperationStatus` values:
 
 | Status | Meaning |
 |---|---|
 | Pending | Queued; no worker thread has taken it. |
-| Running | A worker thread has taken it. Tokens may be applied to private staged state; nothing is published until the commit. |
+| Running | A worker thread has taken it. Tokens may be applied to private staged state, and a generation may have used draws of a private copy of the stream; nothing is published until the commit. |
 | Succeeded | Committed. The branch is at the new boundary and Ready. |
-| Failed | Rolled back after an error. The branch is at its prior boundary and Ready. |
-| Cancelled | Rolled back after a cancellation. The branch is at its prior boundary and Ready. |
+| Failed | Rolled back after an error. The branch, including its sampling stream, is at its prior boundary and Ready. |
+| Cancelled | Rolled back after a cancellation. The branch, including its sampling stream, is at its prior boundary and Ready. |
 
 The last three are final. The branch is Ready (or Discarded, see below)
-before `status()` reports a final value or `wait()` returns. An empty
-`Operation` (default-constructed or moved-from) reports `Failed`.
+before `status()` reports a final value or `wait()` returns
+(`test_ready_when_final` in `tests/async_sampling_tests.cpp`). An empty
+handle (default-constructed or moved-from) reports `Failed`.
 
 ## Legal transitions
 
@@ -97,6 +103,14 @@ before `status()` reports a final value or `wait()` returns. An empty
 | any | destroy or overwrite the `Operation` | The operation is not cancelled: it runs to its end and its result is dropped. | `test_dropped_operation_completes` |
 | Pending / Running | destroy the `Runtime`, or move-assign another runtime over it | Pending operations are cancelled; Running ones are cancelled at their next check unless already committed; then the worker threads are joined. Every `Operation` has a final result afterwards and stays usable. | `test_runtime_destroyed_with_operations`, `test_runtime_move_with_operations` |
 | Pending / Running | move-construct the `Runtime` | Operations continue under the new runtime object; the moved-from one returns `InvalidHandle` from every call that returns a `Result`, a default-constructed `Config` from `config()`, and all-zero `memory_stats()`. | `test_runtime_move_with_operations`, `test_moved_from_runtime` |
+| Ready | `sample_and_advance_async(branch, config)` | Ready → Advancing; returns a `SampleOperation` in Pending. The configuration is copied; changing or destroying the caller's object afterwards has no effect. | `test_async_matches_sync`, `test_config_copied` (async sampling) |
+| Pending / Running generation | the generation commits | Advancing → Ready at the new boundary; status Succeeded. Result (tokens, stop token, position, logits), state, sampling stream and storage accounting equal those of the same `sample_and_advance` call, bit for bit. | `test_async_matches_sync` (async sampling); `test_async_generation_matches_sync` in `tests/llama_cpp_tests.cpp` (per-sequence cache) |
+| Pending / Running generation | an error while generating (allocation, budget, injected fault, non-finite logits) | Advancing → Ready at the prior boundary, sampling stream unchanged; status Failed. A retry gives the same tokens. | `test_failures_while_generating` |
+| Pending generation | `cancel()` | Completes at once: Advancing → Ready, unchanged; status Cancelled, also while an operation of either kind ahead of it is running. | `test_pending_cancel_in_queue`, `test_busy_matrix` |
+| Running generation, not committed | `cancel()` | Takes effect at the next check: before the generation starts, then after each sampled token is fed, on both backends. There is no check between a choice and its feed or after a stop token, so the check after the last fed token (or before start) is the last one. Advancing → Ready at the prior boundary: position, state, sampling stream (including `draws`), boundary logits and live storage as before the call; status Cancelled. A retry gives the same tokens. | `test_cancel_at_every_point`; `test_async_generation_cancel` in `tests/llama_cpp_tests.cpp` |
+| Running generation, past its last check | `cancel()` | No effect; status Succeeded. | `test_cancel_at_every_point`, `test_late_cancel_is_ignored` |
+| any | destroy or overwrite the `SampleOperation` | The generation is not cancelled: it runs to its end and commits; its result is dropped. If the branch handle was destroyed too, the branch is then Discarded and its storage freed. | `test_handle_and_branch_drops` |
+| Pending / Running generation | destroy the `Runtime`, or move-assign another runtime over it | As for advances: queued generations are cancelled at once, a running one at its next check (within one token), and the workers are joined; every `SampleOperation` reports Cancelled afterwards unless it had committed. | `test_runtime_destruction_and_moves`; `test_async_generation_runtime_destroyed` in `tests/llama_cpp_tests.cpp` |
 | Advancing | `inspect(snapshot)`, `fork(snapshot)`, `root_snapshot()`, `memory_stats()`, and every call on other branches | Unaffected; snapshots, including the one the branch was forked from, keep their state. | `test_siblings_and_snapshots_unaffected` |
 | finalized | slot reuse by a later `fork` | Same slot id, higher generation; the old handle still gets `StaleHandle`. | `test_independent_branches_and_keep` |
 | finalized at the maximum generation | later `fork` | The slot is retired and never reused; a fresh slot is allocated. | `test_generation_exhaustion_is_not_reused` |
@@ -175,17 +189,53 @@ never holds more operations than there are live branches.
 | Any other exception while computing | `InternalFailure` | unchanged | *code only* |
 
 The configuration rows apply even when `max_tokens` is 0. Tokens chosen
-before a failure are not reported. There is no asynchronous form, so no
-`Cancelled` result.
+before a failure are not reported. The synchronous call cannot be cancelled.
 
-### `Operation`
+### `sample_and_advance_async(branch, config)`
+
+After the runtime check, the configuration is copied into the operation;
+every later check reads that copy. The checks of `sample_and_advance` up to
+and including `PositionLimit` then run in the same order and are returned by
+the call itself, with the same codes; no `SampleOperation` is created
+(`test_submission_errors` compares each row with the synchronous call).
+
+| Condition | Reported by | `ErrorCode` | State after | Test |
+|---|---|---|---|---|
+| Runtime is moved-from | call | `InvalidHandle` | unchanged | `test_submission_errors` |
+| The operation or the copy of the configuration cannot be allocated | call | `ResourceExhausted` | unchanged | `test_config_copy_allocation_failure`; `sweep_sample_async` and `sweep_rejections` in `tests/allocation_failure_tests.cpp` |
+| Branch handle is empty | call | `InvalidHandle` | unchanged | `test_submission_errors` |
+| Branch belongs to another runtime | call | `WrongRuntime` | unchanged | `test_submission_errors` |
+| Another call holds the branch, or an asynchronous advance or generation on it is Pending or Running | call | `Busy` | unchanged | `test_submission_errors`, `require_busy` in `tests/async_sampling_tests.cpp` |
+| Branch was kept or discarded | call | `StaleHandle` | unchanged | `test_submission_errors` |
+| `temperature`, `top_p` or `vocabulary_size` as for `sample_and_advance` | call | `InvalidArgument` | unchanged | `test_submission_errors` |
+| A stop token `>= vocabulary_size` | call | `InvalidToken` | unchanged | `test_submission_errors` |
+| `max_tokens >= 1` on a model-backend state without logits | call | `InvalidArgument` | unchanged | `test_submission_errors` (test backend) |
+| Position plus `max_tokens` would exceed `max_position`, even if a stop token would end the generation earlier | call | `PositionLimit` | unchanged | `test_submission_errors` |
+| The operation cannot be queued, or a worker thread cannot be allocated | call | `ResourceExhausted` | unchanged; branch Ready | `sweep_sample_async` |
+| No worker thread can be started (the system refuses the thread) | call | `ResourceExhausted` | unchanged | *code only* |
+| Allocation fails or the memory budget would be exceeded while feeding a token | `wait` | `ResourceExhausted` | unchanged, including the sampling stream; a retry gives the identical result | `test_failures_while_generating`, `sweep_sample_async` |
+| Logits from a model backend contain NaN or +inf, or no finite value | `wait` | `InternalFailure` | unchanged, including the sampling stream | `test_failures_while_generating` |
+| Cancelled before its last check | `wait` | `Cancelled` | unchanged, including the sampling stream | `test_cancel_at_every_point`, `test_pending_cancel_in_queue` |
+| Runtime destroyed or move-assigned over before the commit | `wait` | `Cancelled` | unchanged (no runtime handle can use it any more) | `test_runtime_destruction_and_moves` |
+| Any other exception while computing | `wait` | `InternalFailure` | unchanged | *code only* |
+
+A generation occupies its worker thread from its first token to its last.
+Operations queued behind it, of either kind, start only when a worker is
+free, so with the default single worker they wait for the whole generation
+(`test_mixed_queue`); a Pending operation can still be cancelled at once.
+
+### `Operation` and `SampleOperation`
 
 | Call and condition | Result | Test |
 |---|---|---|
-| `wait()` on an empty handle | `InvalidHandle` | `test_operation_handle_rules` |
-| `wait()` when the result cannot be copied | `ResourceExhausted`; a later `wait()` can succeed | `test_wait_copy_failure` in `tests/allocation_failure_tests.cpp` |
-| `status()` on an empty handle | `Failed` | `test_operation_handle_rules` |
-| `cancel()` on an empty or finished handle | no effect | `test_operation_handle_rules`, `test_runtime_destroyed_with_operations` |
+| `wait()` on an empty handle | `InvalidHandle` | `test_operation_handle_rules`, `test_empty_handles` |
+| `wait()` when the result cannot be copied | `ResourceExhausted`; a later `wait()` can succeed | `test_wait_copy_failure` in `tests/allocation_failure_tests.cpp` (`Operation`); *code only* for `SampleOperation`, which shares the implementation |
+| `status()` on an empty handle | `Failed` | `test_operation_handle_rules`, `test_empty_handles` |
+| `cancel()` on an empty or finished handle | no effect | `test_operation_handle_rules`, `test_runtime_destroyed_with_operations`, `test_empty_handles` |
+
+The two handle types are distinct: neither converts to the other, and code
+written for `Operation` in 0.4.0 compiles unchanged
+(`tests/api_compatibility.cpp`).
 
 ### `discard_or_keep(branch, decision)`
 
@@ -254,17 +304,19 @@ never changes state.
 
 No call that returns a `Result` throws. Every allocation of
 `root_snapshot`, `fork`, `advance`, `sample_and_advance`, KEEP, DISCARD,
-`inspect`, `advance_async` (submission and worker) and `Runtime::create` is
-failed in turn, alone and together with every later allocation, in both
-storage modes with and without a window: the call returns
-`ResourceExhausted` or its normal result, leaves every branch and snapshot
-and the live figures of `memory_stats()` unchanged, and a retry equals an
-uninterrupted run. `Operation::wait` is swept the same way
+`inspect`, `advance_async` and `sample_and_advance_async` (submission and
+worker) and `Runtime::create` is failed in turn, alone and together with
+every later allocation, in both storage modes with and without a window: the
+call returns `ResourceExhausted` or its normal result, leaves every branch
+and snapshot and the live figures of `memory_stats()` unchanged, and a retry
+equals an uninterrupted run. `Operation::wait` is swept the same way
 (`test_wait_copy_failure`). A rejected call keeps its error code when an
-allocation fails, except that `advance_async` allocates its operation before
-validating and may report `ResourceExhausted` instead; an error message that
-cannot be allocated is left empty (`sweep_public_calls`, `sweep_async`,
-`sweep_rejections` in `tests/allocation_failure_tests.cpp`).
+allocation fails, except that `advance_async` and `sample_and_advance_async`
+allocate their operation (and its copy of the tokens or configuration)
+before validating and may report `ResourceExhausted` instead; an error
+message that cannot be allocated is left empty (`sweep_public_calls`,
+`sweep_async`, `sweep_sample_async`, `sweep_rejections` in
+`tests/allocation_failure_tests.cpp`).
 
 ## Not implemented
 
@@ -273,12 +325,12 @@ of the following exist, and no code path produces them:
 
 | Planned item | Status |
 |---|---|
-| Advancing → Cancelling → Discarded | Not implemented as planned. A cancelled advance rolls the branch back to Ready at its prior boundary instead; a cancel never discards a branch. A synchronous `advance` cannot be cancelled. |
+| Advancing → Cancelling → Discarded | Not implemented as planned. A cancelled advance or generation rolls the branch back to Ready at its prior boundary instead; a cancel never discards a branch. A synchronous `advance` or `sample_and_advance` cannot be cancelled. |
 | Advancing → Poisoned on unrecoverable partial failure | Not implemented. No `Poisoned` state or error code exists; every failure leaves the prior boundary. |
-| Stopping work already inside the model engine | Not implemented. A cancel is only observed between tokens (reference model) or between llama.cpp chunks of up to 512 tokens. |
+| Stopping work already inside the model engine | Not implemented. A cancel is only observed between tokens (reference model, and generations on llama.cpp) or between llama.cpp advance chunks of up to 512 tokens. |
+| Keeping a partial generation (stop and commit what was fed) | Not implemented. A cancelled generation keeps nothing. Splitting a generation into calls of a few tokens gives the same tokens as one call and loses at most the current call on cancel. |
 | Waiting backpressure policies | Not implemented. Exhausted budgets and slots fail at once with `ResourceExhausted`. |
 | Caller-supplied executors, completion callbacks, priorities | Not implemented. Each runtime runs operations first in, first out on its own `Config::async_worker_threads` threads. |
-| Asynchronous sampling, cancelling a generation | Not implemented. `sample_and_advance` is synchronous only; there is no `sample_and_advance_async`. |
 | Sliding window on a model backend | Not implemented. The window exists in the reference model only. |
 
 `ErrorCode` values used by the runtime today are `InvalidArgument`,

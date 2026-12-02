@@ -30,8 +30,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <future>
@@ -39,6 +41,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <span>
@@ -1919,6 +1922,325 @@ void test_largest_accepted_configuration(std::uint32_t context) {
           where + ": engine state must return to its baseline");
 }
 
+// --- Asynchronous generation (sample_and_advance_async). -------------------
+//
+// As for synchronous generations, results are compared bit for bit with the
+// synchronous call only in the per-sequence cache; in the unified cache only
+// structure and atomicity are checked. Atomicity (view, stream, boundary
+// logits, memory_stats, scratch sequences) is checked exactly in both.
+
+// Ends the process, naming the step, if a test stops making progress: a
+// missing pause point makes wait_until_async_paused() block forever.
+class StallGuard {
+ public:
+  StallGuard() : thread_([this] { watch(); }) {}
+  StallGuard(const StallGuard&) = delete;
+  StallGuard& operator=(const StallGuard&) = delete;
+  ~StallGuard() {
+    {
+      std::lock_guard lock(mutex_);
+      stop_ = true;
+    }
+    condition_.notify_all();
+    thread_.join();
+  }
+
+  void step(const std::string& name) {
+    std::lock_guard lock(mutex_);
+    name_ = name;
+    last_ = std::chrono::steady_clock::now();
+  }
+
+ private:
+  static constexpr std::chrono::seconds kLimit{120};
+
+  void watch() {
+    std::unique_lock lock(mutex_);
+    while (!stop_) {
+      condition_.wait_for(lock, std::chrono::milliseconds(200));
+      if (!stop_ && std::chrono::steady_clock::now() - last_ > kLimit) {
+        std::cerr << "branchforge_llama_cpp_tests ("
+                  << (g_unified ? "unified cache" : "per-sequence cache")
+                  << "): no progress for " << kLimit.count()
+                  << " s; stalled at: " << name_ << std::endl;
+        std::_Exit(1);
+      }
+    }
+  }
+
+  std::mutex mutex_;
+  std::condition_variable condition_;
+  std::chrono::steady_clock::time_point last_ = std::chrono::steady_clock::now();
+  std::string name_ = "start";
+  bool stop_ = false;
+  std::thread thread_;
+};
+
+bool same_sample(const SampleResult& a, const SampleResult& b) {
+  return a.position == b.position && a.tokens == b.tokens &&
+         a.stop_token == b.stop_token && a.logits.size() == b.logits.size() &&
+         (a.logits.empty() || same_bits(a.logits, b.logits));
+}
+
+// `generated` from `branch` equals the synchronous `expected` from a branch
+// with the same start and stream: exactly in the per-sequence cache, by
+// structure in the unified cache.
+void require_generation_like(const Runtime& runtime,
+                             const SampleResult& generated,
+                             const Branch& branch,
+                             const SampleResult& expected,
+                             const StateView& expected_view,
+                             const Tokens& prefix,
+                             const StateView& start_view,
+                             const std::string& context) {
+  if (!g_unified) {
+    require(same_sample(generated, expected),
+            context + ": not bit-identical to the synchronous generation");
+    require(same_view(view_of(runtime, branch, context), expected_view),
+            context + ": view or stream differs from the synchronous generation");
+    return;
+  }
+  const StateView view = view_of(runtime, branch, context);
+  require(generated.position == prefix.size() + generated.tokens.size(),
+          context + ": position");
+  require(view.attention_tokens == concat({prefix, generated.tokens}),
+          context + ": history");
+  require(view.sampling.draws == start_view.sampling.draws +
+                                     generated.tokens.size() +
+                                     (generated.stop_token ? 1U : 0U),
+          context + ": draws");
+  require(generated.logits.size() == g_vocabulary, context + ": logits");
+}
+
+// Generation settings for the asynchronous tests: greedy, plain and
+// filtered sampling, and a stop token that the plain generation of `start`
+// samples in the middle (per-sequence cache only, where a rerun reproduces
+// it).
+std::vector<SamplingConfig> async_generation_configs(const Runtime& runtime,
+                                                     const Snapshot& start,
+                                                     std::uint32_t max_tokens) {
+  std::vector<SamplingConfig> configs{sampling(0.0, 0, 1.0, max_tokens),
+                                      sampling(1.0, 0, 1.0, max_tokens),
+                                      sampling(0.8, 20, 0.9, max_tokens)};
+  if (!g_unified) {
+    Branch probe = take(runtime.fork(start, kClone), "stop probe");
+    const Tokens run = take(runtime.sample_and_advance(probe, configs[1]),
+                            "stop probe").tokens;
+    for (std::size_t at = run.size() / 2; at > 0; --at) {
+      if (std::find(run.begin(), run.begin() + static_cast<std::ptrdiff_t>(at),
+                    run[at]) == run.begin() + static_cast<std::ptrdiff_t>(at)) {
+        configs.push_back(sampling(1.0, 0, 1.0, max_tokens, Tokens{run[at]}));
+        break;
+      }
+    }
+  }
+  return configs;
+}
+
+void test_async_generation_matches_sync() {
+  StallGuard guard;
+  const Tokens prefix = make_tokens(311, 12);
+  constexpr std::uint32_t kTokens = 10;
+  Runtime runtime = make_runtime(6);
+  const Snapshot start = prefix_snapshot(runtime, prefix);
+  for (const SamplingConfig& generation :
+       async_generation_configs(runtime, start, kTokens)) {
+    const std::string context =
+        "async generation, temperature " + std::to_string(generation.temperature) +
+        ", stop tokens " + std::to_string(generation.stop_tokens.size());
+    guard.step(context);
+    Branch oracle = take(runtime.fork(start, kClone), context + ": oracle");
+    const StateView start_view = view_of(runtime, oracle, context);
+    const SampleResult expected =
+        take(runtime.sample_and_advance(oracle, generation), context + ": sync");
+    const StateView expected_view = view_of(runtime, oracle, context);
+    take(runtime.discard_or_keep(oracle, BranchDecision::Discard), context);
+
+    Branch branch = take(runtime.fork(start, kClone), context + ": fork");
+    branchforge::SampleOperation operation =
+        take(runtime.sample_and_advance_async(branch, generation), context);
+    const SampleResult generated = take(operation.wait(), context + ": wait");
+    require(operation.status() == branchforge::OperationStatus::Succeeded,
+            context + ": status");
+    require_generation_like(runtime, generated, branch, expected, expected_view,
+                            prefix, start_view, context);
+    if (!generation.stop_tokens.empty()) {
+      require(generated.stop_token == generation.stop_tokens.front(),
+              context + ": the stop token was not reached");
+    }
+    require_same(boundary(runtime, branch, context), generated.logits,
+                 context + ": boundary logits");
+  }
+}
+
+// Cancellation before start, after each fed token, and after the commit.
+// A cancelled generation leaves the branch, its stream, its logits,
+// memory_stats and the engine's sequences as they were, and a retry
+// reproduces the uninterrupted generation.
+void test_async_generation_cancel() {
+  StallGuard guard;
+  const Tokens prefix = make_tokens(321, 12);
+  constexpr std::uint32_t kTokens = 6;
+  constexpr std::uint32_t kMaxStates = 4;
+  auto hooks = std::make_shared<TestHooks>();
+  Runtime runtime = make_hooked_runtime(hooks, kMaxStates);
+  {
+    const Snapshot start = prefix_snapshot(runtime, prefix);
+    std::vector<SamplingConfig> configs =
+        async_generation_configs(runtime, start, kTokens);
+    configs.erase(configs.begin() + 2);
+    for (const SamplingConfig& generation : configs) {
+      Branch oracle = take(runtime.fork(start, kClone), "oracle");
+      const StateView start_view = view_of(runtime, oracle, "oracle");
+      const SampleResult expected =
+          take(runtime.sample_and_advance(oracle, generation), "oracle");
+      const StateView expected_view = view_of(runtime, oracle, "oracle");
+      take(runtime.discard_or_keep(oracle, BranchDecision::Discard), "oracle");
+      const std::size_t fed = expected.tokens.size();
+
+      enum class Point { BeforeStart, AfterTokens, AfterCommit };
+      std::vector<std::pair<Point, std::size_t>> cases{{Point::BeforeStart, 0}};
+      for (std::size_t count = 1; count <= fed; ++count) {
+        cases.emplace_back(Point::AfterTokens, count);
+      }
+      cases.emplace_back(Point::AfterCommit, 0);
+      for (const auto& [point, count] : cases) {
+        const std::string context =
+            "async generation cancel " +
+            (point == Point::BeforeStart
+                 ? std::string("before start")
+                 : point == Point::AfterCommit
+                       ? std::string("after commit")
+                       : "after " + std::to_string(count) + " of " +
+                             std::to_string(fed) + " tokens") +
+            ", temperature " + std::to_string(generation.temperature) +
+            ", stop tokens " + std::to_string(generation.stop_tokens.size());
+        guard.step(context);
+        Branch branch = take(runtime.fork(start, kClone), context + ": fork");
+        const StateView before = view_of(runtime, branch, context);
+        const Logits at_start = boundary(runtime, branch, context);
+        const MemoryStats stats_before = runtime.memory_stats();
+        switch (point) {
+          case Point::BeforeStart:
+            hooks->pause_next_async_before_start();
+            break;
+          case Point::AfterTokens:
+            hooks->pause_next_async_after_tokens(count);
+            break;
+          case Point::AfterCommit:
+            hooks->pause_next_async_after_commit();
+            break;
+        }
+        branchforge::SampleOperation operation =
+            take(runtime.sample_and_advance_async(branch, generation), context);
+        hooks->wait_until_async_paused();
+        require(operation.status() == branchforge::OperationStatus::Running,
+                context + ": status while paused");
+        require_busy(runtime, branch, context);
+        require_error(runtime.sample_and_advance(branch, generation),
+                      ErrorCode::Busy, context + ": sample_and_advance");
+        require_error(runtime.sample_and_advance_async(branch, generation),
+                      ErrorCode::Busy, context + ": sample_and_advance_async");
+        operation.cancel();
+        const auto result = operation.wait();
+        operation.cancel();
+        if (point == Point::AfterCommit) {
+          require(result.has_value(),
+                  context + ": a cancel after the commit must be ignored");
+          require(operation.status() == branchforge::OperationStatus::Succeeded,
+                  context + ": status");
+          require_generation_like(runtime, result.value(), branch, expected,
+                                  expected_view, prefix, start_view, context);
+          continue;
+        }
+        require_error(result, ErrorCode::Cancelled, context);
+        require(operation.status() == branchforge::OperationStatus::Cancelled,
+                context + ": status");
+        require(same_view(view_of(runtime, branch, context), before),
+                context + ": view or stream changed by a cancelled generation");
+        require_same(boundary(runtime, branch, context), at_start,
+                     context + ": boundary logits changed");
+        require(same_stats(runtime.memory_stats(), stats_before),
+                context + ": memory_stats (engine state bytes) changed");
+        branchforge::SampleOperation retry =
+            take(runtime.sample_and_advance_async(branch, generation),
+                 context + ": retry");
+        require_generation_like(runtime, take(retry.wait(), context + ": retry"),
+                                branch, expected, expected_view, prefix,
+                                start_view, context + ": retry");
+      }
+    }
+  }
+  guard.step("async generation cancel: sequences");
+  // Every scratch sequence of the cancelled generations was released.
+  require_all_sequences_free(runtime, kMaxStates,
+                             "after cancelled asynchronous generations");
+}
+
+// While a generation is paused inside the engine it holds the engine lock:
+// a fork waits until the generation ends.
+void test_async_generation_holds_the_engine_lock() {
+  StallGuard guard;
+  guard.step("engine lock during a paused generation");
+  const Tokens prefix = make_tokens(331, 10);
+  auto hooks = std::make_shared<TestHooks>();
+  Runtime runtime = make_hooked_runtime(hooks, 4);
+  const Snapshot start = prefix_snapshot(runtime, prefix);
+  Branch branch = take(runtime.fork(start, kClone), "fork");
+  hooks->pause_next_async_after_tokens(2);
+  branchforge::SampleOperation operation =
+      take(runtime.sample_and_advance_async(branch, sampling(1.0, 0, 1.0, 4)),
+           "submit");
+  hooks->wait_until_async_paused();
+  auto fork = std::async(std::launch::async, [&] { return runtime.fork(start); });
+  require(fork.wait_for(std::chrono::milliseconds(300)) ==
+              std::future_status::timeout,
+          "a fork completed while a generation held the engine lock");
+  operation.cancel();
+  require_error(operation.wait(), ErrorCode::Cancelled, "cancelled generation");
+  take(fork.get(), "fork after the generation ended");
+}
+
+// Destroying the Runtime cancels a generation paused inside the engine and
+// the operations queued behind it; branch and snapshot handles outlive it.
+void test_async_generation_runtime_destroyed() {
+  StallGuard guard;
+  const Tokens prefix = make_tokens(341, 10);
+  for (const bool move_assign : {false, true}) {
+    const std::string context = move_assign
+                                    ? "runtime move-assigned during a generation"
+                                    : "runtime destroyed during a generation";
+    guard.step(context);
+    auto hooks = std::make_shared<TestHooks>();
+    std::optional<Runtime> runtime(make_hooked_runtime(hooks, 6));
+    const Snapshot start = prefix_snapshot(*runtime, prefix);
+    Branch running = take(runtime->fork(start, kClone), context);
+    Branch queued = take(runtime->fork(start, kClone), context);
+    Branch queued_advance = take(runtime->fork(start, kClone), context);
+    hooks->pause_next_async_after_tokens(3);
+    const SamplingConfig generation = sampling(1.0, 0, 1.0, 8);
+    branchforge::SampleOperation first =
+        take(runtime->sample_and_advance_async(running, generation), context);
+    hooks->wait_until_async_paused();
+    branchforge::SampleOperation second =
+        take(runtime->sample_and_advance_async(queued, generation), context);
+    Operation third =
+        take(runtime->advance_async(queued_advance, Tokens{5, 6}), context);
+    if (move_assign) {
+      *runtime = make_runtime(2);
+    } else {
+      runtime.reset();
+    }
+    require(first.status() == branchforge::OperationStatus::Cancelled &&
+                second.status() == branchforge::OperationStatus::Cancelled &&
+                third.status() == branchforge::OperationStatus::Cancelled,
+            context + ": operations not cancelled by the time it returned");
+    require_error(first.wait(), ErrorCode::Cancelled, context + ": running");
+    require_error(second.wait(), ErrorCode::Cancelled, context + ": queued");
+    require_error(third.wait(), ErrorCode::Cancelled, context + ": advance");
+  }
+}
+
 int main(int argc, char** argv) {
   if (argc != 2) {
     std::cerr << "usage: branchforge_llama_cpp_tests <model.gguf>\n";
@@ -1976,6 +2298,10 @@ int main(int argc, char** argv) {
       test_concurrent_generations();
       test_largest_accepted_configuration(16);
       test_largest_accepted_configuration(256);
+      test_async_generation_matches_sync();
+      test_async_generation_cancel();
+      test_async_generation_holds_the_engine_lock();
+      test_async_generation_runtime_destroyed();
     } catch (const std::exception& exception) {
       std::cerr << "branchforge_llama_cpp_tests (" << mode
                 << "): " << exception.what() << '\n';

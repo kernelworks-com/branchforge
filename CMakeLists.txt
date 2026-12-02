@@ -76,6 +76,21 @@ if(BUILD_TESTING)
     tests/allocation_failure_tests.cpp tests/allocation_tracker.cpp)
   target_link_libraries(branchforge_allocation_failure_tests PRIVATE branchforge Threads::Threads)
   add_test(NAME branchforge_allocation_failure_tests COMMAND branchforge_allocation_failure_tests)
+
+  # Asynchronous sampling, on the reference model and on a test backend
+  # behind the internal backend interface; also compiles the source
+  # compatibility checks of the handle types.
+  add_executable(branchforge_async_sampling_tests tests/async_sampling_tests.cpp
+    tests/api_compatibility.cpp tests/allocation_tracker.cpp)
+  target_link_libraries(branchforge_async_sampling_tests PRIVATE branchforge Threads::Threads)
+  target_include_directories(branchforge_async_sampling_tests PRIVATE src)
+  add_test(NAME branchforge_async_sampling_tests COMMAND branchforge_async_sampling_tests)
+
+  # A missing pause point or cancellation check makes these tests wait
+  # forever rather than fail; the timeout turns that into a failure. The
+  # property replaces ctest --timeout, so it matches the 300 s of the CI jobs.
+  set_tests_properties(branchforge_async_sampling_tests branchforge_async_tests
+    branchforge_allocation_failure_tests PROPERTIES TIMEOUT 300)
 endif()
 
 install(TARGETS branchforge
@@ -155,4 +170,8 @@ endif()
 option(BRANCHFORGE_BACKEND_LLAMA_CPP "Build the llama.cpp backend and its tests" OFF)
 if(BRANCHFORGE_BACKEND_LLAMA_CPP)
   include(cmake/BranchforgeLlamaCpp.cmake)
+  if(TEST branchforge_llama_cpp_tests)
+    # The asynchronous tests use pause points; see the other TIMEOUT above.
+    set_tests_properties(branchforge_llama_cpp_tests PROPERTIES TIMEOUT 600)
+  endif()
 endif()
