@@ -110,13 +110,14 @@ jobs:
       # The ThreadSanitizer runtime aborts with "unexpected memory mapping"
       # when the kernel uses more mmap randomization bits than its memory
       # layout allows, as recent Ubuntu runner kernels do. 28 bits works.
+      # sysctl -w prints the value it set; reading the key needs root on the
+      # runner, so it is not read again below.
       - name: Lower mmap randomization for ThreadSanitizer
         run: sudo sysctl -w vm.mmap_rnd_bits=28
       - name: Record tools
         run: |
           cmake --version
           clang++-18 --version
-          sysctl vm.mmap_rnd_bits
       # The benchmark is single-threaded and its smoke test adds nothing
       # here, so it is not built.
       - name: Configure
