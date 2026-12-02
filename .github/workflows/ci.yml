@@ -94,6 +94,51 @@ jobs:
       - name: Test with the llama.cpp backend
         if: matrix.llama
         run: ctest --test-dir build-llama --output-on-failure --no-tests=error
+  # ThreadSanitizer on the reference-model tests. A separate job, not a matrix
+  # row, so the four test rows keep their check names and this check can stay
+  # out of the required set until it has been green three times. It is not
+  # marked continue-on-error: a report turns it red. source-delivery does not
+  # depend on it. The llama.cpp backend is not built here.
+  tsan:
+    name: ubuntu-24.04 / clang++-18 / ThreadSanitizer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      # The ThreadSanitizer runtime aborts with "unexpected memory mapping"
+      # when the kernel uses more mmap randomization bits than its memory
+      # layout allows, as recent Ubuntu runner kernels do. 28 bits works.
+      - name: Lower mmap randomization for ThreadSanitizer
+        run: sudo sysctl -w vm.mmap_rnd_bits=28
+      - name: Record tools
+        run: |
+          cmake --version
+          clang++-18 --version
+          sysctl vm.mmap_rnd_bits
+      # The benchmark is single-threaded and its smoke test adds nothing
+      # here, so it is not built.
+      - name: Configure
+        run: >-
+          cmake -S . -B build
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DCMAKE_CXX_COMPILER=clang++-18
+          -DCMAKE_CXX_FLAGS="-Wall -Wextra -Wpedantic -Werror -fsanitize=thread -fno-omit-frame-pointer"
+          -DBUILD_TESTING=ON
+          -DBRANCHFORGE_BUILD_BENCHMARKS=OFF
+      - name: Build
+        run: cmake --build build --parallel 2
+      # halt_on_error makes the first report end the test process with a
+      # failure. Races depend on timing, so every test runs up to three times
+      # and stops at its first failure. The per-test timeout ends a hung test
+      # after 5 minutes instead of letting it use the whole job timeout.
+      - name: Test
+        env:
+          TSAN_OPTIONS: halt_on_error=1 second_deadlock_stack=1
+        run: >-
+          ctest --test-dir build --output-on-failure --no-tests=error
+          --repeat until-fail:3 --timeout 300
   source-delivery:
     name: Test and deliver source archive
     needs: test
