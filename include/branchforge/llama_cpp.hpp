@@ -17,11 +17,11 @@ struct LlamaCppConfig {
   // Token positions available to each snapshot and branch. advance fails with
   // PositionLimit beyond it.
   std::uint32_t context_tokens = 4096;
-  // Maximum number of live snapshot states plus live branches. Copies of one
-  // Snapshot handle count once. fork and root_snapshot fail with
-  // ResourceExhausted when the limit is reached.
+  // Maximum number of live snapshot states plus live branches, 1 to 255 and
+  // less than context_tokens. Copies of one Snapshot handle count once. fork
+  // and root_snapshot fail with ResourceExhausted when the limit is reached.
   std::uint32_t max_states = 8;
-  // Threads used by the engine for every call.
+  // Threads used by the engine for every call, 1 to 512.
   int threads = 1;
   // llama.cpp's kv_unified setting. false (the default) gives every engine
   // sequence its own attention cache of context_tokens cells, so the context
