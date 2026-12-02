@@ -128,6 +128,21 @@ samplers.
 - The runtime's engine lock is held for the whole call, so other advances
   and generations on the same runtime wait until it ends. `max_tokens` 0
   does not touch the engine.
+- `sample_and_advance_async` runs the same generation on the runtime's
+  single worker thread and gives the same result. Cancellation is checked
+  before the generation starts and after each fed token (after each
+  one-token `llama_process` call), so a cancel waits for at most one choice
+  and one decode. A cancelled generation removes its scratch sequence like
+  a failed one: the branch's token history, logits, sampling stream and
+  `engine_state_bytes` are unchanged, and a retry samples the same tokens.
+- A generation holds the engine lock from its start to its end, also while
+  a test hook has paused it. Until it finishes or is cancelled, `fork`,
+  `root_snapshot`, `memory_stats`, every advance or generation of another
+  branch, and releasing any other branch or snapshot state of that runtime
+  (destroying or DISCARDing the last handle of a state) block. Because the runtime has one
+  worker, every asynchronous operation queued behind a long generation waits
+  for it; cancel the generation, or split it into calls with a smaller
+  `max_tokens`, to bound the wait.
 - It is all or nothing, like `advance`: any failure removes the scratch
   sequence and leaves the branch, its token history, logits, stream and
   `engine_state_bytes` unchanged. With a full unified cache it returns
@@ -141,7 +156,8 @@ samplers.
   chunks changed the logits by about 1e-7 (see the numerical contract).
 - With `unified_cache = true` this equality is not promised, as for
   `advance`; the tests then compare only token histories and draw counts.
-- There is no asynchronous generation and no way to cancel one.
+- A cancelled generation keeps none of the tokens it fed; there is no way
+  to stop one and keep its tokens.
 
 The sampling kernel picked the same token for the same logits and stream on
 the four CI configurations it is tested on (see
@@ -248,7 +264,11 @@ For `sample_and_advance` the same check compares generations with the
 one-token loop and a fresh one-token replay (see [Generation](#generation)),
 and covers stop tokens, Split and Clone streams, failures at every step,
 generations on four threads, and that every outcome releases its scratch
-sequence; these generation checks have run on the generated model only.
+sequence. `sample_and_advance_async` is compared with the synchronous call;
+after a cancel before start, after each fed token or after the commit, the
+branch's view, stream, boundary logits and `memory_stats()` are checked,
+a retry is compared again, and afterwards every engine sequence must be
+free. These generation checks have run on the generated model only.
 
 The contract covers `unified_cache = false` only. With per-sequence caches
 every advance check above, the randomized lifecycle test (8 seeds × 80
@@ -394,8 +414,9 @@ claimed.
   limit minus the scratch sequence), and fewer than `context_tokens`.
 - CPU only. No GPU build is supported or tested.
 - Build tree only: no install, export or package configuration yet.
-- Generation is synchronous only and holds the engine lock for the whole
-  call. Every call copies the branch's sequence once.
+- A generation, synchronous or asynchronous, holds the engine lock for the
+  whole call, so other engine calls of the runtime wait for it. Every call
+  copies the branch's sequence once.
 - Every `advance` with at least one token, and every generation with
   `max_tokens >= 1`, also copies the branch's whole token history on the
   host to build the new state's history, so its cost grows with the branch's

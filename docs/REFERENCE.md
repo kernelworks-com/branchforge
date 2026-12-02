@@ -126,7 +126,7 @@ if (submitted) {
   branch becomes Ready. Dropping the `Branch` handle while an operation is
   outstanding lets the operation finish, then discards the branch.
 - `Config::async_worker_threads` (default 1, at least 1) sets the number of
-  worker threads. They start on the first `advance_async` call. Operations run
+  worker threads. They start on the first asynchronous call. Operations start
   first in, first out; there is no caller-supplied executor. Destroying a
   runtime, or move-assigning another one over it, cancels its unfinished
   operations (a committed one completes) and joins its threads; this waits for
@@ -185,9 +185,9 @@ Rules:
   stream and the live `memory_stats()` figures are unchanged, and repeating
   the call gives the identical result. Tokens chosen before the failure are
   not reported.
-- **Synchronous only.** There is no asynchronous form and no way to cancel a
-  generation in progress. While the call runs, other calls on the branch
-  return `Busy`, as for `advance`.
+- **Busy while it runs.** While the call runs, other calls on the branch
+  return `Busy`, as for `advance`. The synchronous call cannot be cancelled;
+  use `sample_and_advance_async` (below) for a generation that can be.
 - **Position limit.** `position + max_tokens` must not exceed
   `Config::max_position`. This is checked before sampling, so a call that a
   stop token would end early is still rejected.
@@ -198,7 +198,7 @@ Errors, in the order they are checked:
 |---|---|
 | Runtime moved-from, or branch handle empty | `InvalidHandle` |
 | Branch belongs to another runtime | `WrongRuntime` |
-| Another call or an `advance_async` operation holds the branch | `Busy` |
+| Another call, or an `advance_async` or `sample_and_advance_async` operation, holds the branch | `Busy` |
 | Branch was kept or discarded | `StaleHandle` |
 | Temperature negative, NaN, infinite, or so small that `1.4426950408889634 / temperature` is not finite | `InvalidArgument` |
 | `top_p` NaN or outside (0, 1] | `InvalidArgument` |
@@ -212,6 +212,58 @@ Errors, in the order they are checked:
 The configuration checks run even when `max_tokens` is 0. The reference
 model's logits are always finite, so the last row can only come from a model
 backend.
+
+### Asynchronous generation
+
+`Runtime::sample_and_advance_async(branch, config)` submits the same
+generation to the runtime's worker threads and returns a
+`Result<SampleOperation>` at once. `SampleOperation` has the surface of
+`Operation`, with `wait()` returning the `SampleResult`:
+
+```cpp
+branchforge::SamplingConfig sampling;
+sampling.max_tokens = 256;
+sampling.stop_tokens = {2};
+auto submitted = runtime.sample_and_advance_async(branch.value(), sampling);
+if (submitted) {
+  branchforge::SampleOperation& generation = submitted.value();
+  // generation.status(): Pending, Running, Succeeded, Failed or Cancelled
+  // generation.cancel(): request cancellation; the branch keeps nothing
+  auto result = generation.wait();  // Result<SampleResult>
+}
+```
+
+- The configuration is copied inside the call; `sampling` may change or go
+  away afterwards. If the copy cannot be allocated, the call returns
+  `ResourceExhausted`. Every check of the table above up to `PositionLimit`
+  is made at submission, on the copy, and returned by the call; errors while
+  generating (`ResourceExhausted`, `InternalFailure`, `Cancelled`) by
+  `wait()`.
+- Success gives exactly the result, state, sampling stream and storage
+  accounting of the synchronous call.
+- Cancellation is checked before the generation starts and after each
+  sampled token is fed, on the reference model and on llama.cpp. There is no
+  check after a stop token: a cancel that arrives after the check that
+  follows the last fed token is ignored, and the generation succeeds. A
+  cancelled or failed generation leaves the branch's position, state,
+  sampling stream (including `draws`) and the live `memory_stats()` figures
+  unchanged, so retrying it samples the same tokens. There is no way to stop
+  a generation and keep the tokens fed so far; to bound what a cancel loses,
+  submit a long generation as several calls with a smaller `max_tokens`,
+  which gives the same tokens (see "Equal to the one-token loop").
+- Until the operation is final, every other call on the branch, synchronous
+  or asynchronous, advance or generation, KEEP, DISCARD and
+  `inspect(branch)`, returns `Busy`.
+- Dropping the `SampleOperation` does not cancel the generation; it runs to
+  its end and commits. Dropping the `Branch` lets it finish, then discards
+  the branch. Destroying or move-assigning over the `Runtime` cancels it, as
+  for advances.
+- A generation occupies a worker thread from its first token to its last.
+  With the default single worker, operations queued behind a long generation
+  wait for it; raise `Config::async_worker_threads` or cancel to avoid that.
+  On llama.cpp, which always has one worker, see
+  [the llama.cpp page](LLAMA_CPP.md#generation) for the engine lock that a
+  generation holds.
 
 ### How a token is chosen
 
@@ -365,9 +417,10 @@ and is not installed. Its numerical contract, capacity limits, extra
 A branch accepts one advance or generation at a time and reports `Busy` to
 any other call while one is outstanding; a discard during an advance returns
 `Busy`. A synchronous `advance` or `sample_and_advance` cannot be cancelled,
-and cancellation never interrupts work inside one llama.cpp chunk. There are
-no device leases, waiting backpressure, or device memory yet. Asynchronous
-sampling, further sampling methods (such as min-p or repetition penalties),
+and cancellation never interrupts work inside one llama.cpp chunk or token
+decode. A cancelled generation keeps none of its tokens. There are no device
+leases, waiting backpressure, or device memory yet. Further sampling methods
+(such as min-p or repetition penalties),
 a sliding window on the llama.cpp backend, finer-grained recurrent deltas,
 checkpoint/replay, eviction policies, real-model benchmarks, packaging of the
 llama.cpp adapter, and GPU backends remain future work.
@@ -388,8 +441,8 @@ Model and adapter compatibility is represented by each runtime's context
 ownership; snapshots cannot be used with another runtime. External application
 side effects are outside the runtime's state boundary. The public `TestHooks`
 type exists for deterministic semantic tests of Busy, failure atomicity and
-cancellation (it can pause an asynchronous advance before it starts, after a
-given token count, or after its commit); it is not a scheduler or fault model
+cancellation (it can pause an asynchronous advance or generation before it
+starts, after a given token count, or after its commit); it is not a scheduler or fault model
 for production backends.
 
 ## Related work

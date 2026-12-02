@@ -74,7 +74,7 @@ shows error handling, branching, inspection, and cleanup. See the
   the branch back ([details](docs/REFERENCE.md#asynchronous-advance)).
 - An optional, experimental CPU-only [llama.cpp backend](docs/LLAMA_CPP.md), built from source and tested with a small random-weight model.
 
-Asynchronous sampling, GPU backends, and validation with
+GPU backends and validation with
 real models are future work; the sliding window is not available on the llama.cpp
 backend. Branches do not merge, and application side effects are outside the
 snapshot. The [CPU benchmark](docs/BENCHMARKS.md) measures only the toy runtime's
