@@ -7,10 +7,15 @@
 // would see free() applied to memory it attributes to operator new. Every
 // form allocates with malloc (or posix_memalign for over-aligned requests)
 // and every matching delete releases with free, so the pairs agree on every
-// C library. Sanitizers intercept malloc, posix_memalign and free, so this
-// works under AddressSanitizer and ThreadSanitizer as well.
+// C library. AddressSanitizer intercepts malloc, posix_memalign and free, so
+// this works under it as well.
+//
+// In a ThreadSanitizer build nothing is replaced and the functions of
+// allocation_tracker.hpp do nothing (see there); that part is at the end.
 
 #include "allocation_tracker.hpp"
+
+#if !BRANCHFORGE_TEST_THREAD_SANITIZER
 
 #include <atomic>
 #include <cstddef>
@@ -110,6 +115,20 @@ void* allocate_aligned_or_throw(std::size_t size, std::align_val_t alignment) {
 
 namespace branchforge_test {
 
+bool allocation_tracking_available() noexcept {
+  // The size is volatile so that the probe cannot be folded away.
+  volatile std::size_t probe_size = 4099;
+  start_allocation_tracking();
+  void* probe = ::operator new(probe_size, std::nothrow);
+  ::operator delete(probe);
+  const bool recorded = stop_allocation_tracking() == probe_size;
+  fail_allocations_after(0);
+  void* refused = ::operator new(probe_size, std::nothrow);
+  const bool failed = disarm_allocation_failure();
+  ::operator delete(refused);
+  return recorded && failed && refused == nullptr;
+}
+
 void start_allocation_tracking() noexcept {
   g_largest.store(0, std::memory_order_relaxed);
   g_tracking.store(true, std::memory_order_seq_cst);
@@ -199,3 +218,18 @@ void operator delete[](void* pointer,
                        const std::nothrow_t&) noexcept {
   std::free(pointer);
 }
+
+#else  // BRANCHFORGE_TEST_THREAD_SANITIZER
+
+namespace branchforge_test {
+
+bool allocation_tracking_available() noexcept { return false; }
+void start_allocation_tracking() noexcept {}
+std::size_t stop_allocation_tracking() noexcept { return 0; }
+void fail_allocations_after(std::size_t, bool) noexcept {}
+bool disarm_allocation_failure() noexcept { return false; }
+void fail_allocations_larger_than(std::size_t) noexcept {}
+
+}  // namespace branchforge_test
+
+#endif  // BRANCHFORGE_TEST_THREAD_SANITIZER

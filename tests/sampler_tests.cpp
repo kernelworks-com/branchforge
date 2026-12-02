@@ -670,6 +670,11 @@ void test_budget_failure_mid_generation(StorageMode mode, std::size_t window) {
           "generation after a budget failure did not start from the same draw");
 }
 
+// Whether allocation_tracker.cpp can observe allocations (set in main), and
+// how many checks were skipped because it cannot.
+bool g_tracking_available = true;
+std::size_t g_tracking_skipped = 0;
+
 // A generation allowed about 2^32 tokens that meets a stop token after a few
 // allocates for the few: with one-token pages, sizing anything by max_tokens
 // would need tens of gigabytes. It matches the same generation with a small
@@ -707,9 +712,13 @@ void test_large_max_tokens(StorageMode mode, std::size_t window) {
     const SampleResult got = sample(
         runtime, large, sampling(1.0, max_tokens, 0, 1.0, stop), "large");
     const std::size_t largest = branchforge_test::stop_allocation_tracking();
-    require(largest <= 64 * 1024,
-            "a generation that fed three tokens made an allocation of " +
-                std::to_string(largest) + " bytes");
+    if (g_tracking_available) {
+      require(largest <= 64 * 1024,
+              "a generation that fed three tokens made an allocation of " +
+                  std::to_string(largest) + " bytes");
+    } else {
+      ++g_tracking_skipped;
+    }
     require(same_sample(got, expected) &&
                 same_view(view(runtime, large), view(runtime, small)),
             "large max_tokens changed the generation");
@@ -1485,6 +1494,12 @@ int main(int argc, char** argv) {
     return 0;
   }
   std::size_t window_cases = 0;
+  g_tracking_available = branchforge_test::allocation_tracking_available();
+  if (!g_tracking_available && !branchforge_test::kThreadSanitizerBuild) {
+    std::cerr << "branchforge_sampler_tests: allocation tracking does not work "
+                 "in a build without ThreadSanitizer\n";
+    return 1;
+  }
   try {
     for_modes_and_windows("fork stream modes", test_fork_stream_modes);
     test_fork_streams_reproducible();
@@ -1509,7 +1524,16 @@ int main(int argc, char** argv) {
     std::cerr << "branchforge_sampler_tests: " << exception.what() << '\n';
     return 1;
   }
-  std::cout << "branchforge_sampler_tests: all sampler checks passed ("
-            << window_cases << " window early-stop cases)\n";
+  if (!g_tracking_available) {
+    std::cout << "branchforge_sampler_tests: allocation tracking is not "
+                 "available in this build; skipped "
+              << g_tracking_skipped
+              << " checks (largest allocation of a large max_tokens "
+                 "generation)\n";
+  }
+  std::cout << "branchforge_sampler_tests: all "
+            << (g_tracking_available ? "" : "other ")
+            << "sampler checks passed (" << window_cases
+            << " window early-stop cases)\n";
   return 0;
 }
