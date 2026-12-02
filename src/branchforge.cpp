@@ -1889,7 +1889,8 @@ namespace {
 // generation for both the reference model and a backend: it takes the next
 // draw of a private copy of the branch's stream, samples one token and
 // records the outcome. Nothing here is published unless the generation
-// commits.
+// commits. The kernel's working memory is allocated on the first choice and
+// reused by every later one.
 class Generation {
  public:
   enum class Failure { None, NonFiniteLogits, LogitCount, Allocation };
@@ -1911,7 +1912,7 @@ class Generation {
     }
     TokenId token = 0;
     try {
-      if (!detail::sample_token(logits, config_, r, token)) {
+      if (!detail::sample_token(logits, config_, r, token, scratch_)) {
         failure_ = Failure::NonFiniteLogits;
         return {Kind::Fail, 0};
       }
@@ -1966,6 +1967,7 @@ class Generation {
   const SamplingConfig& config_;
   SamplingStream stream_;
   std::uint32_t vocabulary_;
+  detail::SamplerScratch scratch_;
   std::vector<TokenId> tokens_;
   std::optional<TokenId> stop_token_;
   Failure failure_ = Failure::None;
