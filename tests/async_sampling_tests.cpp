@@ -32,6 +32,7 @@
 #include <optional>
 #include <random>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -73,6 +74,17 @@ using branchforge_test::same_view;
 using branchforge_test::take;
 
 using Tokens = std::vector<TokenId>;
+
+// A default SamplingConfig changed by `set`. Used instead of aggregate
+// initialisation, which some compilers flag for every member left out
+// (-Wmissing-field-initializers) and which would need updating whenever a
+// member is added.
+template <typename Set>
+SamplingConfig sampling_config(Set&& set) {
+  SamplingConfig config;
+  set(config);
+  return config;
+}
 
 // ---------------------------------------------------------------------------
 // Watchdog: names the step that stopped making progress.
@@ -298,8 +310,10 @@ const Tokens kPrefix{3, 1, 4};
 // A branch with its own stream (Seed `seed`) after kPrefix.
 Branch seeded_branch(const Runtime& runtime, std::uint64_t seed) {
   const Snapshot root = take(runtime.root_snapshot(), "root");
-  Branch branch =
-      take(runtime.fork(root, ForkOptions{StreamMode::Seed, seed}), "fork");
+  ForkOptions options;
+  options.stream = StreamMode::Seed;
+  options.seed = seed;
+  Branch branch = take(runtime.fork(root, options), "fork");
   take(runtime.advance(branch, kPrefix), "prefix");
   return branch;
 }
@@ -396,7 +410,7 @@ void require_busy(const Runtime& runtime, Branch& branch,
                 context + ": advance_async");
   require_error(runtime.sample_and_advance(branch, two), ErrorCode::Busy,
                 context + ": sample_and_advance");
-  require_error(runtime.sample_and_advance(branch, SamplingConfig{.max_tokens = 0}),
+  require_error(runtime.sample_and_advance(branch, sampling_config([](SamplingConfig& c) { c.max_tokens = 0; })),
                 ErrorCode::Busy, context + ": sample_and_advance of 0 tokens");
   require_error(runtime.sample_and_advance_async(branch, two), ErrorCode::Busy,
                 context + ": sample_and_advance_async");
@@ -713,21 +727,24 @@ void test_submission_errors() {
   };
   const double kNaN = std::numeric_limits<double>::quiet_NaN();
   const double kInf = std::numeric_limits<double>::infinity();
-  both(branch, {.temperature = -1.0}, ErrorCode::InvalidArgument,
+  both(branch, sampling_config([](SamplingConfig& c) { c.temperature = -1.0; }), ErrorCode::InvalidArgument,
        "negative temperature");
-  both(branch, {.temperature = kNaN}, ErrorCode::InvalidArgument,
+  both(branch, sampling_config([&](SamplingConfig& c) { c.temperature = kNaN; }), ErrorCode::InvalidArgument,
        "NaN temperature");
-  both(branch, {.temperature = kInf}, ErrorCode::InvalidArgument,
+  both(branch, sampling_config([&](SamplingConfig& c) { c.temperature = kInf; }), ErrorCode::InvalidArgument,
        "infinite temperature");
-  both(branch, {.temperature = 1e-310}, ErrorCode::InvalidArgument,
+  both(branch, sampling_config([](SamplingConfig& c) { c.temperature = 1e-310; }), ErrorCode::InvalidArgument,
        "temperature whose reciprocal is not finite");
-  both(branch, {.top_p = 0.0}, ErrorCode::InvalidArgument, "top_p 0");
-  both(branch, {.top_p = 1.5}, ErrorCode::InvalidArgument, "top_p above 1");
-  both(branch, {.top_p = kNaN}, ErrorCode::InvalidArgument, "top_p NaN");
-  both(branch, {.stop_tokens = {1, 1000}}, ErrorCode::InvalidToken,
+  both(branch, sampling_config([](SamplingConfig& c) { c.top_p = 0.0; }), ErrorCode::InvalidArgument, "top_p 0");
+  both(branch, sampling_config([](SamplingConfig& c) { c.top_p = 1.5; }), ErrorCode::InvalidArgument, "top_p above 1");
+  both(branch, sampling_config([&](SamplingConfig& c) { c.top_p = kNaN; }), ErrorCode::InvalidArgument, "top_p NaN");
+  both(branch, sampling_config([](SamplingConfig& c) { c.stop_tokens = {1, 1000}; }), ErrorCode::InvalidToken,
        "stop token outside the vocabulary");
   // Rejected even with max_tokens 0, as by the synchronous call.
-  both(branch, {.max_tokens = 0, .stop_tokens = {1000}},
+  both(branch, sampling_config([](SamplingConfig& c) {
+         c.max_tokens = 0;
+         c.stop_tokens = {1000};
+       }),
        ErrorCode::InvalidToken, "stop token outside the vocabulary, 0 tokens");
 
   Branch empty;
@@ -802,7 +819,7 @@ void test_submission_errors() {
     require_error(fresh.sample_and_advance(at_root, {}),
                   ErrorCode::InvalidArgument, base + ": no logits (sync)");
     SampleOperation zero = take(
-        fresh.sample_and_advance_async(at_root, {.max_tokens = 0}), base);
+        fresh.sample_and_advance_async(at_root, sampling_config([](SamplingConfig& c) { c.max_tokens = 0; })), base);
     require(take(zero.wait(), base + ": 0 tokens at the root").tokens.empty(),
             base + ": 0 tokens at the root");
   } else {
@@ -1189,7 +1206,7 @@ void test_empty_handles() {
   Runtime runtime = make_runtime();
   Branch branch = seeded_branch(runtime, 9);
   SampleOperation source = take(
-      runtime.sample_and_advance_async(branch, {.max_tokens = 2}), context);
+      runtime.sample_and_advance_async(branch, sampling_config([](SamplingConfig& c) { c.max_tokens = 2; })), context);
   SampleOperation target(std::move(source));
   require(!source.valid() && target.valid(), context + ": move");
   require(source.status() == OperationStatus::Failed,

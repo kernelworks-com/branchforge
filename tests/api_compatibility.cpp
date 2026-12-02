@@ -92,9 +92,10 @@ int run_api_compatibility_patterns(const Runtime& runtime, Branch& branch) {
       const = &Runtime::advance_async;
   Result<SampleResult> (Runtime::*sample)(Branch&, const SamplingConfig&)
       const = &Runtime::sample_and_advance;
-  passed += (runtime.*sample)(branch, {.temperature = 0.0, .max_tokens = 1})
-                ? 1
-                : 0;
+  SamplingConfig greedy;
+  greedy.temperature = 0.0;
+  greedy.max_tokens = 1;
+  passed += (runtime.*sample)(branch, greedy) ? 1 : 0;
   Result<Operation> through_pointer = (runtime.*submit)(branch, tokens);
   if (through_pointer) {
     passed += through_pointer.value().wait() ? 1 : 0;
@@ -104,8 +105,17 @@ int run_api_compatibility_patterns(const Runtime& runtime, Branch& branch) {
   Result<SampleOperation> (Runtime::*generate)(Branch&, const SamplingConfig&)
       const = &Runtime::sample_and_advance_async;
   std::vector<SampleOperation> generations;
-  Result<SampleOperation> designated =
-      runtime.sample_and_advance_async(branch, {.temperature = 0.0, .max_tokens = 2});
+  // A braced designated-initializer argument, which 0.4.x code may pass to
+  // sample_and_advance, also selects the new call. Every member is named:
+  // GCC and Clang warn (-Wmissing-field-initializers) about members left out
+  // of a designated initializer, so a member added to SamplingConfig must be
+  // added here too.
+  Result<SampleOperation> designated = runtime.sample_and_advance_async(
+      branch, {.temperature = 0.0,
+               .top_k = 0,
+               .top_p = 1.0,
+               .max_tokens = 2,
+               .stop_tokens = {}});
   if (designated) {
     generations.push_back(std::move(designated).value());
   }
