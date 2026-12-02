@@ -12,12 +12,14 @@
 // differently between builds.
 
 #include "sampler.hpp"
+#include "sampler_reference_0_4.hpp"
 
 #include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <initializer_list>
 #include <iostream>
 #include <iterator>
 #include <set>
@@ -635,6 +637,216 @@ void test_split_stream() {
         "the seed enters the derivation");
 }
 
+// Exact top-p boundaries at vocabularies of 64 to 2^23, where the kernel finds
+// the cut with a histogram over the order and refines the bucket that holds
+// it. Integer logits at T = log2(e) have weight exactly 2^(40 - distance), so
+// every threshold below is an exact cumulative weight and every expected
+// token follows from integer arithmetic. U = 2^40 is the weight of the
+// maximum. Each case runs through a scratch shared by all cases, which sees
+// vocabularies in the order 5000, 10000, 64, 2^23, 64, and except at 2^23
+// also through the overload with its own scratch and through the frozen
+// 0.4.0 routine, which must agree (at 2^23 the routine is run once).
+constexpr std::uint64_t kTLog2E = 0x3FF71547652B82FEULL;  // 1.4426950408889634
+constexpr std::uint64_t kPOneUlpBelowOne = 0x3FEFFFFFFFFFFFFFULL;
+constexpr std::uint64_t kP0375 = 0x3FD8000000000000ULL;
+constexpr std::uint64_t kP025 = 0x3FD0000000000000ULL;
+constexpr std::uint64_t kP0625 = 0x3FE4000000000000ULL;
+constexpr std::uint64_t kP075 = 0x3FE8000000000000ULL;
+
+branchforge::detail::SamplerScratch shared_scratch;
+
+struct Draw {
+  std::uint64_t r;
+  TokenId expected;
+};
+
+// Which routines a case runs through; the cases at vocabulary 2^23 skip some
+// to keep sanitizer builds fast.
+enum class Runs { All, Scratch, ScratchAndReference };
+
+void expect_tokens(const std::vector<float>& logits,
+                   const SamplingConfig& config,
+                   std::initializer_list<Draw> draws,
+                   const std::string& what,
+                   Runs runs = Runs::All) {
+  for (const Draw& draw : draws) {
+    const std::string label = what + " r=" + hex(draw.r);
+    TokenId token = ~TokenId{0};
+    if (runs == Runs::All) {
+      check(sample_token(logits, config, draw.r, token) &&
+                token == draw.expected,
+            label + " gave " + std::to_string(token) + ", expected " +
+                std::to_string(draw.expected));
+    }
+    token = ~TokenId{0};
+    check(sample_token(logits, config, draw.r, token, shared_scratch) &&
+              token == draw.expected,
+          label + " with a reused scratch gave " + std::to_string(token) +
+              ", expected " + std::to_string(draw.expected));
+    if (runs != Runs::Scratch) {
+      token = ~TokenId{0};
+      check(branchforge::detail::reference_0_4::sample_token(logits, config,
+                                                             draw.r, token) &&
+                token == draw.expected,
+            label + " 0.4.0 routine gave " + std::to_string(token));
+    }
+  }
+}
+
+// Vocabulary 64. Logit 0 at id 37; -1 at ids 5, 50; -2 at ids 1, 20, 33, 60;
+// -3 at ids 2, 9, 14, 27, 41, 44, 55, 63. Each group weighs U, total 4U. The
+// other ids are -inf (multiples of 3) or -45 (finite, weight 0).
+std::vector<float> boundary_logits_64() {
+  std::vector<std::uint32_t> bits(64);
+  for (std::size_t i = 0; i < bits.size(); ++i) {
+    bits[i] = i % 3 == 0 ? kNegInf : int_bits(-45);
+  }
+  bits[37] = int_bits(0);
+  for (const std::size_t i : {5, 50}) bits[i] = int_bits(-1);
+  for (const std::size_t i : {1, 20, 33, 60}) bits[i] = int_bits(-2);
+  for (const std::size_t i : {2, 9, 14, 27, 41, 44, 55, 63}) {
+    bits[i] = int_bits(-3);
+  }
+  return logits_from(bits);
+}
+
+void test_exact_boundaries_64() {
+  const std::vector<float> logits = boundary_logits_64();
+  // top-p 1/2: threshold 2U is reached exactly by the last token of the -1
+  // bucket (37, 5, 50 in order). Kept by id: 5 (U/2), 37 (U), 50 (U/2);
+  // target = r * 2U / 2^64 = r >> 23.
+  expect_tokens(logits, config_of(kTLog2E, 0, kP05),
+                {{0, 5}, {1ULL << 62, 37}, {(3ULL << 62) - 1, 37},
+                 {3ULL << 62, 50}, {~0ULL, 50}},
+                "64: top-p 1/2 at a bucket edge");
+  // top-p 3/8: threshold 1.5U is reached inside the -1 bucket by id 5. Kept
+  // 5 (U/2), 37 (U); target = floor(3r / 2^25), U/2 from r = ceil(2^64 / 3).
+  expect_tokens(logits, config_of(kTLog2E, 0, kP0375),
+                {{0, 5}, {0x5555555555555555ULL, 5},
+                 {0x5555555555555556ULL, 37}, {~0ULL, 37}},
+                "64: top-p 3/8 inside a bucket");
+  // top-p 3/4: threshold 3U ends the -2 bucket. Cumulative by id: 1 U/4,
+  // 5 3U/4, 20 U, 33 5U/4, 37 9U/4, 50 11U/4, 60 3U; target 9U/4 from
+  // r = 3 * 2^62.
+  expect_tokens(logits, config_of(kTLog2E, 0, kP075),
+                {{0, 1}, {(3ULL << 62) - 1, 37}, {3ULL << 62, 50}, {~0ULL, 60}},
+                "64: top-p 3/4 at a bucket edge");
+  // top-p 2^-33: threshold 0 keeps only the maximum.
+  expect_tokens(logits, config_of(kTLog2E, 0, kPTiny), {{0, 37}, {~0ULL, 37}},
+                "64: top-p below 2^-32");
+  // top-p one ulp below 1: threshold 4U - 2^10 needs every weighted token.
+  expect_tokens(logits, config_of(kTLog2E, 0, kPOneUlpBelowOne),
+                {{0, 1}, {~0ULL, 63}}, "64: top-p one ulp below 1");
+  // top-k 3 keeps 37, 5, 50 (total 2U); with top-p 1/2 only 37.
+  expect_tokens(logits, config_of(kTLog2E, 3, kP1),
+                {{0, 5}, {3ULL << 62, 50}}, "64: top-k 3");
+  expect_tokens(logits, config_of(kTLog2E, 3, kP05), {{0, 37}, {~0ULL, 37}},
+                "64: top-k 3, top-p 1/2");
+}
+
+// Vocabulary 5000. Logit 0 at id 4999 (U); -7 at ids 0..383 (2^33 each, 3U);
+// -9 at ids 2900..4947 (2^31 each, 4U); total 8U. The rest is -inf (even ids
+// below 1000) or -50 (finite, weight 0): 4692 finite logits. The -7 and -9
+// groups each fill one histogram bucket with far more than 48 tokens, so the
+// cut inside them is found by refinement on the id digits.
+void test_exact_boundaries_5000() {
+  std::vector<std::uint32_t> bits(5000);
+  for (std::size_t i = 0; i < bits.size(); ++i) {
+    if (i < 384) {
+      bits[i] = int_bits(-7);
+    } else if (i >= 2900 && i < 4948) {
+      bits[i] = int_bits(-9);
+    } else {
+      bits[i] = i < 1000 && i % 2 == 0 ? kNegInf : int_bits(-50);
+    }
+  }
+  bits[4999] = int_bits(0);
+  const std::vector<float> logits = logits_from(bits);
+
+  // top-p 1/4: threshold 2U = 4999 plus ids 0..127. target = r >> 23.
+  expect_tokens(logits, config_of(kTLog2E, 0, kP025),
+                {{0, 0}, {1ULL << 56, 1}, {(1ULL << 63) - 1, 127},
+                 {1ULL << 63, 4999}, {~0ULL, 4999}},
+                "5000: top-p 1/4 inside the -7 bucket");
+  // top-p 1/2: threshold 4U ends the -7 bucket. target = r >> 22.
+  const std::initializer_list<Draw> half = {{0, 0},
+                                            {1ULL << 62, 128},
+                                            {(3ULL << 62) - 1, 383},
+                                            {3ULL << 62, 4999},
+                                            {~0ULL, 4999}};
+  expect_tokens(logits, config_of(kTLog2E, 0, kP05), half,
+                "5000: top-p 1/2 at a bucket edge");
+  // top-p 5/8: threshold 5U = 4999, 0..383 and 2900..3411; target =
+  // floor(5r / 2^24). 4U from r = ceil(2^66 / 5); 3U + 100 * 2^31 from
+  // r = 0xA39999999999999A selects id 3000.
+  expect_tokens(logits, config_of(kTLog2E, 0, kP0625),
+                {{0, 0}, {0xA399999999999999ULL, 2999},
+                 {0xA39999999999999AULL, 3000}, {0xCCCCCCCCCCCCCCCCULL, 3411},
+                 {0xCCCCCCCCCCCCCCCDULL, 4999}},
+                "5000: top-p 5/8 inside the -9 bucket");
+  // top-k 129 keeps 4999 and 0..127 (2U); top-p 3/4 then keeps 4999 and
+  // 0..63 (1.5U), target = floor(3r / 2^25).
+  expect_tokens(logits, config_of(kTLog2E, 129, kP075),
+                {{0, 0}, {0x5555555555555555ULL, 63},
+                 {0x5555555555555556ULL, 4999}},
+                "5000: top-k 129, top-p 3/4");
+  // top-k 4500 (above the heap limit, below 4692) keeps every weighted
+  // token, as does top-k 4692; both equal no top-k.
+  expect_tokens(logits, config_of(kTLog2E, 4500, kP05), half,
+                "5000: top-k 4500, top-p 1/2");
+  expect_tokens(logits, config_of(kTLog2E, 4692, kP05), half,
+                "5000: top-k 4692, top-p 1/2");
+  expect_tokens(logits, config_of(kTLog2E, 4500, kP1),
+                {{0, 0}, {~0ULL, 4999}}, "5000: top-k 4500");
+}
+
+// Vocabulary 10000: logit 0 at id 0 (U), -10 at every other id (2^30 each).
+// Top-k 1025 keeps ids 0..1024 (2U); top-k 4097 keeps 0..4096 (5U).
+void test_exact_top_k_bounds() {
+  std::vector<std::uint32_t> bits(10000, int_bits(-10));
+  bits[0] = int_bits(0);
+  const std::vector<float> logits = logits_from(bits);
+  expect_tokens(logits, config_of(kTLog2E, 1025, kP1),
+                {{0, 0}, {(1ULL << 63) - 1, 0}, {1ULL << 63, 1}, {~0ULL, 1024}},
+                "10000: top-k 1025");
+  // target = floor(5r / 2^24): 4U from ceil(2^66 / 5) passes id 3072.
+  expect_tokens(logits, config_of(kTLog2E, 4097, kP1),
+                {{0, 0}, {0xCCCCCCCCCCCCCCCCULL, 3072},
+                 {0xCCCCCCCCCCCCCCCDULL, 3073}, {~0ULL, 4096}},
+                "10000: top-k 4097");
+  // top-p 1/2 of 5U keeps 0..1536 (2.5U).
+  expect_tokens(logits, config_of(kTLog2E, 4097, kP05),
+                {{0, 0}, {~0ULL, 1536}}, "10000: top-k 4097, top-p 1/2");
+}
+
+// 2^23 equal logits: every weight is U, so the total is 2^63 exactly, the
+// largest the kernel can meet. threshold = ceil(2^63 * p32 / 2^32) must not
+// overflow, and every token falls into one histogram bucket. With all tokens
+// kept the token is r >> 41; with the first 2^22 kept it is r >> 42. The
+// cases are few because each costs seconds in sanitizer builds.
+void test_total_of_two_to_the_63() {
+  const std::vector<float> logits(std::size_t{1} << 23, f32(kPosZero));
+  expect_tokens(logits, config_of(kT1, 0, kP1),
+                {{0x0123456789ABCDEFULL, 0x91A2}}, "2^23: all kept",
+                Runs::Scratch);
+  expect_tokens(logits, config_of(kT1, 0, kP05),
+                {{0x0123456789ABCDEFULL, 0x48D1}}, "2^23: top-p 1/2",
+                Runs::ScratchAndReference);
+  // p32 = 2^32 - 1: threshold 2^63 - 2^31 still needs every token.
+  expect_tokens(logits, config_of(kT1, 0, kPOneUlpBelowOne),
+                {{~0ULL, (1U << 23) - 1}}, "2^23: top-p one ulp below 1",
+                Runs::Scratch);
+}
+
+void test_exact_boundaries() {
+  test_exact_boundaries_5000();
+  test_exact_top_k_bounds();
+  test_exact_boundaries_64();
+  test_total_of_two_to_the_63();
+  // Smaller again after the largest vocabulary.
+  test_exact_boundaries_64();
+}
+
 // Sampled frequencies over a fixed stream track softmax. Expected counts are
 // round(N * softmax) for logits {0, 1, 2, 3, -1} at T = 1, and the tolerance
 // is six standard deviations; the stream is fixed, so the outcome never
@@ -678,6 +890,7 @@ int main() {
     test_generated_digest();
     test_split_stream();
     test_frequencies_track_softmax();
+    test_exact_boundaries();
   } catch (const std::exception& exception) {
     std::cerr << "branchforge_sampler_kernel_tests: " << exception.what() << '\n';
     return 1;

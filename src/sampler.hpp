@@ -76,6 +76,34 @@ SamplingConfigError check_sampling_config(const SamplingConfig& config,
 bool valid_sampling_config(const SamplingConfig& config,
                            std::size_t vocabulary) noexcept;
 
+// Working memory of sample_token, kept between calls only to reuse its
+// allocations. Every call overwrites whatever it reads, so the contents left
+// by an earlier call (with any vocabulary or configuration, including one
+// that threw) never affect a result. One scratch must not be used by two
+// calls at the same time.
+//
+// Sizes for a vocabulary of V tokens: `weights` 8 * V bytes unless top-k is
+// at most 4096 (and below the number of finite logits), when `candidates`
+// holds 16 bytes per entry instead: k entries, or every finite logit when
+// there are at most 1024 of them (at most 64 KiB). With top-p below 1,
+// `histogram` takes 32 KiB and `bucket` 4 bytes per token of one histogram
+// bucket, at most 4 * V bytes. So at most 12 * V bytes plus 96 KiB: 1.5 MiB
+// plus 96 KiB at V = 131072.
+struct SamplerScratch {
+  struct Candidate {
+    std::uint64_t order;
+    std::uint64_t weight;
+  };
+  // Weights by token id; for top-k above 4096 first the finite tokens'
+  // orders.
+  std::vector<std::uint64_t> weights;
+  // The ids of the tokens in the bucket that holds the top-p cut.
+  std::vector<std::uint32_t> bucket;
+  // The candidates of top-k up to 4096.
+  std::vector<Candidate> candidates;
+  std::vector<std::uint64_t> histogram;
+};
+
 // Samples one token from `logits` with the random value `r`.
 //
 // Returns false, leaving `out` unchanged, when a logit is NaN or +inf, when
@@ -95,11 +123,19 @@ bool valid_sampling_config(const SamplingConfig& config,
 // is the first kept token, in ascending id, whose cumulative weight exceeds
 // floor(r * total / 2^64).
 //
+// The result depends only on the arguments above, never on `scratch`, and is
+// the same for both overloads; the first one uses a scratch of its own.
+//
 // May throw std::bad_alloc.
 bool sample_token(std::span<const float> logits,
                   const SamplingConfig& config,
                   std::uint64_t r,
                   TokenId& out);
+bool sample_token(std::span<const float> logits,
+                  const SamplingConfig& config,
+                  std::uint64_t r,
+                  TokenId& out,
+                  SamplerScratch& scratch);
 
 // Weight of a token at scaled distance y below the maximum logit:
 // 0 when y is not below 40 (including +inf), otherwise, with q = floor(y * 2^40), the Q62

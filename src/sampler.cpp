@@ -161,11 +161,11 @@ SamplingConfigError check_kernel_rules(const SamplingConfig& config,
 }
 
 // A candidate token: `order` sorts ascending as (logit descending, id
-// ascending), and its low 32 bits are the token id.
-struct Candidate {
-  std::uint64_t order;
-  std::uint64_t weight;
-};
+// ascending), and its low 32 bits are the token id. Two tokens never have the
+// same order, so every sort, heap and selection below that compares orders
+// (or ids) has a unique result, whatever the standard library does with equal
+// keys.
+using Candidate = SamplerScratch::Candidate;
 
 std::uint64_t candidate_order(std::uint32_t key, std::uint32_t id) noexcept {
   return (static_cast<std::uint64_t>(~key) << 32) | id;
@@ -175,12 +175,321 @@ TokenId candidate_id(const Candidate& candidate) noexcept {
   return static_cast<TokenId>(lo32(candidate.order));
 }
 
-bool by_order(const Candidate& a, const Candidate& b) noexcept {
+// Function objects rather than functions, so that the algorithms inline them.
+constexpr auto by_order = [](const Candidate& a, const Candidate& b) noexcept {
   return a.order < b.order;
+};
+
+constexpr auto by_id = [](const Candidate& a, const Candidate& b) noexcept {
+  return lo32(a.order) < lo32(b.order);
+};
+
+bool is_finite_bits(std::uint32_t bits) noexcept {
+  return (bits & kFloatExponentMask) != kFloatExponentMask;
 }
 
-bool by_id(const Candidate& a, const Candidate& b) noexcept {
-  return lo32(a.order) < lo32(b.order);
+// The order of token `id` with logit bit pattern `bits` (not NaN).
+std::uint64_t order_of(std::uint32_t bits, std::size_t id) noexcept {
+  return candidate_order(order_key(bits), static_cast<std::uint32_t>(id));
+}
+
+// Top-k up to this k keeps its candidates in a short list, found with a
+// bounded heap, or by selection among all finite logits when there are at
+// most kSelectAllLimit of them (faster for small vocabularies).
+constexpr std::size_t kHeapTopKLimit = 4096;
+constexpr std::size_t kSelectAllLimit = 1024;
+
+// The top-p cut histograms the top 12 bits of the order first, then refines
+// the boundary bucket 8 bits at a time until few enough candidates remain to
+// sort.
+constexpr int kBucketBits = 12;
+constexpr std::size_t kBuckets = std::size_t{1} << kBucketBits;
+constexpr int kDigitBits = 8;
+constexpr std::size_t kDigits = std::size_t{1} << kDigitBits;
+constexpr std::size_t kSortLimit = 48;
+
+std::size_t bucket_of(std::uint32_t bits) noexcept {
+  // The top 12 bits of the order are the top 12 bits of ~key.
+  return static_cast<std::size_t>(~order_key(bits) >> (32 - kBucketBits));
+}
+
+// ceil(total * trunc(top_p * 2^32) / 2^32) for top_p in (0, 1).
+std::uint64_t top_p_threshold(std::uint64_t total, double top_p) noexcept {
+  // top_p * 2^32 is exact and below 2^32.
+  const auto p32 = static_cast<std::uint64_t>(
+      static_cast<std::int64_t>(top_p * 4294967296.0));
+  // total <= 2^23 * 2^40 = 2^63 (reached with 2^23 equal logits) and
+  // p32 < 2^32, so the high part of the product is below 2^31 and the shift
+  // below cannot overflow; the result is at most total.
+  const std::uint64_t product_hi = mulhi64(total, p32);
+  const std::uint64_t product_lo = total * p32;
+  std::uint64_t threshold = (product_hi << 32) | (product_lo >> 32);
+  if (lo32(product_lo) != 0) {
+    ++threshold;
+  }
+  return threshold;
+}
+
+// The kept set of top-p, as the largest kept order and the kept weight.
+struct Cut {
+  std::uint64_t order;
+  std::uint64_t kept;
+};
+
+// Finds the cut among the tokens `ids`: every token with a nonzero weight
+// whose order has the same bits above `shift + 8` as theirs. Every token
+// ordered before all of them is kept, with weight sum `before` < threshold,
+// and the cut lies among them. Reorders and shrinks `ids`.
+Cut refine_cut(std::span<const float> logits,
+               const std::vector<std::uint64_t>& weights,
+               std::vector<std::uint32_t>& ids,
+               std::uint64_t before,
+               std::uint64_t threshold,
+               int shift,
+               std::vector<std::uint64_t>& histogram) {
+  const auto order = [&logits](std::uint32_t id) {
+    return order_of(std::bit_cast<std::uint32_t>(logits[id]), id);
+  };
+  // After the digit at shift 4 the remaining orders differ only in their low
+  // four bits, so at most 16 remain and the loop ends.
+  for (; ids.size() > kSortLimit && shift >= 0; shift -= kDigitBits) {
+    std::fill_n(histogram.begin(), kDigits, std::uint64_t{0});
+    for (const std::uint32_t id : ids) {
+      histogram[(order(id) >> shift) & (kDigits - 1)] += weights[id];
+    }
+    // The digits' weights sum to at least threshold - before, so the scan
+    // stops before kDigits.
+    std::size_t digit = 0;
+    while (before + histogram[digit] < threshold) {
+      before += histogram[digit];
+      ++digit;
+    }
+    std::size_t kept = 0;
+    for (const std::uint32_t id : ids) {
+      if (((order(id) >> shift) & (kDigits - 1)) == digit) {
+        ids[kept++] = id;
+      }
+    }
+    ids.resize(kept);
+  }
+  std::sort(ids.begin(), ids.end(),
+            [&order](std::uint32_t a, std::uint32_t b) {
+              return order(a) < order(b);
+            });
+  std::uint64_t cumulative = before;
+  for (const std::uint32_t id : ids) {
+    cumulative += weights[id];
+    if (cumulative >= threshold) {
+      return {order(id), cumulative};
+    }
+  }
+  return {~std::uint64_t{0}, cumulative};  // unreachable
+}
+
+// Top-k with k at most kHeapTopKLimit and below the number of finite logits
+// (`finite`): finds the k smallest orders, with a bounded max-heap unless
+// there are few finite logits, then applies top-p and the selection to that
+// short list as the 0.4.0 kernel did.
+bool sample_small_top_k(std::span<const float> logits,
+                        const SamplingConfig& config,
+                        std::uint64_t r,
+                        std::size_t finite,
+                        double lmax,
+                        double scale,
+                        TokenId& out,
+                        std::vector<Candidate>& candidates) {
+  const std::size_t k = config.top_k;
+  candidates.clear();
+  if (finite <= kSelectAllLimit) {
+    // Few finite logits: collect them all and select the k smallest orders.
+    candidates.reserve(finite);
+    for (std::size_t i = 0; i < logits.size(); ++i) {
+      const auto bits = std::bit_cast<std::uint32_t>(logits[i]);
+      if (is_finite_bits(bits)) {
+        candidates.push_back(Candidate{order_of(bits, i), 0});
+      }
+    }
+    const auto kth = candidates.begin() + k;
+    std::nth_element(candidates.begin(), kth, candidates.end(), by_order);
+    candidates.erase(kth, candidates.end());
+  } else {
+    candidates.reserve(k);
+    for (std::size_t i = 0; i < logits.size(); ++i) {
+      const auto bits = std::bit_cast<std::uint32_t>(logits[i]);
+      if (!is_finite_bits(bits)) {
+        continue;
+      }
+      const std::uint64_t order = order_of(bits, i);
+      if (candidates.size() < k) {
+        candidates.push_back(Candidate{order, 0});
+        std::push_heap(candidates.begin(), candidates.end(), by_order);
+      } else if (order < candidates.front().order) {
+        // The heap's front is its largest order; replace it.
+        std::pop_heap(candidates.begin(), candidates.end(), by_order);
+        candidates.back().order = order;
+        std::push_heap(candidates.begin(), candidates.end(), by_order);
+      }
+    }
+  }
+  // Zero-weight tokens can never be selected and never change a prefix sum.
+  std::size_t kept = 0;
+  std::uint64_t total = 0;
+  for (const Candidate& candidate : candidates) {
+    const double distance =
+        lmax - static_cast<double>(logits[candidate_id(candidate)]);
+    const std::uint64_t weight = weight_q40(distance * scale);
+    if (weight != 0) {
+      candidates[kept++] = Candidate{candidate.order, weight};
+      total += weight;
+    }
+  }
+  candidates.resize(kept);
+
+  if (config.top_p < 1.0) {
+    std::sort(candidates.begin(), candidates.end(), by_order);
+    const std::uint64_t threshold = top_p_threshold(total, config.top_p);
+    std::size_t prefix = 0;
+    total = 0;
+    while (prefix < candidates.size() && total < threshold) {
+      total += candidates[prefix].weight;
+      ++prefix;
+    }
+    if (prefix == 0) {
+      // threshold 0: only the first maximum.
+      total = candidates.front().weight;
+      prefix = 1;
+    }
+    candidates.resize(prefix);
+  }
+  std::sort(candidates.begin(), candidates.end(), by_id);
+
+  const std::uint64_t target = mulhi64(r, total);
+  std::uint64_t cumulative = 0;
+  for (const Candidate& candidate : candidates) {
+    cumulative += candidate.weight;
+    if (cumulative > target) {
+      out = candidate_id(candidate);
+      return true;
+    }
+  }
+  return false;  // unreachable
+}
+
+// Writes the weight of every token to weights[0, logits.size()), zero unless
+// the logit is finite and, when kBounded, its order is at most `bound`; when
+// kHistogram, adds each weight to the histogram bucket of its order. Returns
+// the weight sum. The four instantiations keep the tests out of the loop.
+template <bool kHistogram, bool kBounded>
+std::uint64_t fill_weights(std::span<const float> logits,
+                           double lmax,
+                           double scale,
+                           std::uint64_t bound,
+                           std::vector<std::uint64_t>& weights,
+                           std::vector<std::uint64_t>& histogram) noexcept {
+  std::uint64_t total = 0;
+  for (std::size_t i = 0; i < logits.size(); ++i) {
+    const auto bits = std::bit_cast<std::uint32_t>(logits[i]);
+    std::uint64_t weight = 0;
+    if (is_finite_bits(bits) && (!kBounded || order_of(bits, i) <= bound)) {
+      weight = weight_q40((lmax - static_cast<double>(logits[i])) * scale);
+    }
+    weights[i] = weight;
+    total += weight;
+    if (kHistogram) {
+      histogram[bucket_of(bits)] += weight;
+    }
+  }
+  return total;
+}
+
+// Everything else: weights by token id in one pass (only tokens ordered at
+// or before `bound` get one), the top-p cut by histogram, and the selection
+// by one scan in ascending id.
+bool sample_by_id(std::span<const float> logits,
+                  const SamplingConfig& config,
+                  std::uint64_t r,
+                  double lmax,
+                  double scale,
+                  std::size_t best,
+                  std::uint64_t bound,
+                  TokenId& out,
+                  SamplerScratch& scratch) {
+  const std::size_t vocabulary = logits.size();
+  const bool use_top_p = config.top_p < 1.0;
+  std::vector<std::uint64_t>& weights = scratch.weights;
+  std::vector<std::uint64_t>& histogram = scratch.histogram;
+  weights.resize(vocabulary);
+  if (use_top_p) {
+    histogram.assign(kBuckets, 0);
+  }
+
+  // Every entry of weights[0, vocabulary) and of the histogram is written
+  // before it is read, so nothing from an earlier call survives.
+  // No finite token has order ~0 (its key would be 0), so ~0 means no bound.
+  const bool bounded = bound != ~std::uint64_t{0};
+  std::uint64_t total = 0;
+  if (use_top_p) {
+    total = bounded ? fill_weights<true, true>(logits, lmax, scale, bound,
+                                               weights, histogram)
+                    : fill_weights<true, false>(logits, lmax, scale, bound,
+                                                weights, histogram);
+  } else {
+    total = bounded ? fill_weights<false, true>(logits, lmax, scale, bound,
+                                                weights, histogram)
+                    : fill_weights<false, false>(logits, lmax, scale, bound,
+                                                 weights, histogram);
+  }
+
+  std::uint64_t cut = ~std::uint64_t{0};
+  if (use_top_p) {
+    const std::uint64_t threshold = top_p_threshold(total, config.top_p);
+    if (threshold == 0) {
+      // Only the first maximum, which has the smallest order.
+      cut = order_of(std::bit_cast<std::uint32_t>(logits[best]), best);
+      total = weights[best];
+    } else {
+      // threshold <= total, the sum of all buckets, so the scan stops
+      // before kBuckets.
+      std::uint64_t before = 0;
+      std::size_t bucket = 0;
+      while (before + histogram[bucket] < threshold) {
+        before += histogram[bucket];
+        ++bucket;
+      }
+      std::vector<std::uint32_t>& ids = scratch.bucket;
+      ids.clear();
+      for (std::size_t i = 0; i < vocabulary; ++i) {
+        if (weights[i] != 0 &&
+            bucket_of(std::bit_cast<std::uint32_t>(logits[i])) == bucket) {
+          ids.push_back(static_cast<std::uint32_t>(i));
+        }
+      }
+      const Cut found =
+          refine_cut(logits, weights, ids, before, threshold,
+                     64 - kBucketBits - kDigitBits, histogram);
+      cut = found.order;
+      total = found.kept;
+    }
+  }
+
+  // The maximum logit has weight exactly 2^40 and is always kept, so
+  // total >= 2^40 > target and the loop always selects a token.
+  const std::uint64_t target = mulhi64(r, total);
+  std::uint64_t cumulative = 0;
+  for (std::size_t i = 0; i < vocabulary; ++i) {
+    const std::uint64_t weight = weights[i];
+    if (weight == 0 ||
+        (use_top_p &&
+         order_of(std::bit_cast<std::uint32_t>(logits[i]), i) > cut)) {
+      continue;
+    }
+    cumulative += weight;
+    if (cumulative > target) {
+      out = static_cast<TokenId>(i);
+      return true;
+    }
+  }
+  return false;  // unreachable
 }
 
 }  // namespace
@@ -275,6 +584,15 @@ bool sample_token(std::span<const float> logits,
                   const SamplingConfig& config,
                   std::uint64_t r,
                   TokenId& out) {
+  SamplerScratch scratch;
+  return sample_token(logits, config, r, out, scratch);
+}
+
+bool sample_token(std::span<const float> logits,
+                  const SamplingConfig& config,
+                  std::uint64_t r,
+                  TokenId& out,
+                  SamplerScratch& scratch) {
   const std::size_t vocabulary = logits.size();
   if (check_kernel_rules(config, vocabulary) != SamplingConfigError::None) {
     return false;
@@ -309,106 +627,35 @@ bool sample_token(std::span<const float> logits,
 
   const double lmax = static_cast<double>(logits[best]);
   const double scale = kLog2E / config.temperature;
-  const auto weight_of = [&](std::size_t i) {
-    const double distance = lmax - static_cast<double>(logits[i]);
-    const double y = distance * scale;
-    return weight_q40(y);
-  };
-  const auto is_finite_logit = [&](std::size_t i) {
-    return (std::bit_cast<std::uint32_t>(logits[i]) & kFloatExponentMask) !=
-           kFloatExponentMask;
-  };
 
-  // Zero-weight tokens can never be selected and never change a prefix sum,
-  // so they are dropped as soon as their weight is known. Likewise top-k with
-  // k at least the number of finite logits keeps every token that can have a
-  // nonzero weight and is the same as no top-k.
-  const bool use_top_k = config.top_k != 0 && config.top_k < finite;
-  const bool use_top_p = config.top_p < 1.0;
-  std::vector<Candidate> candidates;
-  if (use_top_k) {
-    candidates.reserve(finite);
-    for (std::size_t i = 0; i < vocabulary; ++i) {
-      if (is_finite_logit(i)) {
-        candidates.push_back(Candidate{
-            candidate_order(order_key(std::bit_cast<std::uint32_t>(logits[i])),
-                            static_cast<std::uint32_t>(i)),
-            0});
-      }
-    }
-    // Orders are distinct, so the first k are the same set for any
-    // selection algorithm.
-    const auto kth = candidates.begin() + config.top_k;
-    std::nth_element(candidates.begin(), kth, candidates.end(), by_order);
-    candidates.erase(kth, candidates.end());
-    std::size_t kept = 0;
-    for (const Candidate& candidate : candidates) {
-      const std::uint64_t weight = weight_of(candidate_id(candidate));
-      if (weight != 0) {
-        candidates[kept++] = Candidate{candidate.order, weight};
-      }
-    }
-    candidates.resize(kept);
-  } else {
-    for (std::size_t i = 0; i < vocabulary; ++i) {
-      if (!is_finite_logit(i)) {
-        continue;
-      }
-      const std::uint64_t weight = weight_of(i);
-      if (weight != 0) {
-        candidates.push_back(Candidate{
-            candidate_order(order_key(std::bit_cast<std::uint32_t>(logits[i])),
-                            static_cast<std::uint32_t>(i)),
-            weight});
-      }
+  // Top-k with k at least the number of finite logits keeps every token that
+  // can have a nonzero weight and is the same as no top-k.
+  if (config.top_k == 0 || config.top_k >= finite) {
+    return sample_by_id(logits, config, r, lmax, scale, best,
+                        ~std::uint64_t{0}, out, scratch);
+  }
+  if (config.top_k <= kHeapTopKLimit) {
+    return sample_small_top_k(logits, config, r, finite, lmax, scale, out,
+                              scratch.candidates);
+  }
+  // Large k: the kept tokens are the finite ones whose order is at most the
+  // k-th smallest order, which is unique because orders are distinct. The
+  // orders are gathered in the weights array, which sample_by_id then
+  // overwrites.
+  std::vector<std::uint64_t>& orders = scratch.weights;
+  orders.resize(vocabulary);
+  std::size_t count = 0;
+  for (std::size_t i = 0; i < vocabulary; ++i) {
+    const auto bits = std::bit_cast<std::uint32_t>(logits[i]);
+    if (is_finite_bits(bits)) {
+      orders[count++] = order_of(bits, i);
     }
   }
-
-  if (use_top_p) {
-    std::sort(candidates.begin(), candidates.end(), by_order);
-    std::uint64_t total = 0;
-    for (const Candidate& candidate : candidates) {
-      total += candidate.weight;
-    }
-    // top_p is in (0, 1), so top_p * 2^32 is exact and below 2^32.
-    const auto p32 = static_cast<std::uint64_t>(
-        static_cast<std::int64_t>(config.top_p * 4294967296.0));
-    // threshold = ceil(total * p32 / 2^32); total < 2^63, so the high part
-    // of the product is below 2^31.
-    const std::uint64_t product_hi = mulhi64(total, p32);
-    const std::uint64_t product_lo = total * p32;
-    std::uint64_t threshold = (product_hi << 32) | (product_lo >> 32);
-    if (lo32(product_lo) != 0) {
-      ++threshold;
-    }
-    std::size_t prefix = 0;
-    std::uint64_t cumulative = 0;
-    while (prefix < candidates.size() && cumulative < threshold) {
-      cumulative += candidates[prefix].weight;
-      ++prefix;
-    }
-    candidates.resize(prefix == 0 ? 1 : prefix);
-  }
-  if (use_top_k || use_top_p) {
-    std::sort(candidates.begin(), candidates.end(), by_id);
-  }
-
-  // The maximum logit has weight exactly 2^40, so total >= 2^40 > target
-  // and the loop always selects a token. Total <= 2^23 * 2^40.
-  std::uint64_t total = 0;
-  for (const Candidate& candidate : candidates) {
-    total += candidate.weight;
-  }
-  const std::uint64_t target = mulhi64(r, total);
-  std::uint64_t cumulative = 0;
-  for (const Candidate& candidate : candidates) {
-    cumulative += candidate.weight;
-    if (cumulative > target) {
-      out = candidate_id(candidate);
-      return true;
-    }
-  }
-  return false;  // unreachable
+  const auto kth = orders.begin() + (config.top_k - 1);
+  std::nth_element(orders.begin(), kth, orders.begin() + count);
+  const std::uint64_t bound = *kth;
+  return sample_by_id(logits, config, r, lmax, scale, best, bound, out,
+                      scratch);
 }
 
 }  // namespace branchforge::detail

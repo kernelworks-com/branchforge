@@ -254,8 +254,13 @@ makes no promise that they match, so on that backend sampled tokens are only
 claimed reproducible for the same build, machine, thread count and call
 schedule.
 
-Top-p sorts the remaining candidates (all tokens with a nonzero weight when
-top-k is off); it is not optimised. Measured costs per sampled token are in
+Top-p does not sort the candidates: it sums their weights in a 4096-bucket
+histogram of the ranking and sorts only the few tokens left after refining
+the bucket that holds the cut. Top-k up to 4096 keeps a bounded heap. These
+change only the speed: the kept set and the chosen token follow the rules
+above exactly, as in 0.4.0. One `sample_and_advance` call reuses its working
+memory for every token: at most 12 bytes per vocabulary entry plus 96 KiB,
+about 1.6 MiB at 131,072 tokens. Measured costs per sampled token are in
 [the benchmark page](BENCHMARKS.md#sampling-kernel-timing).
 
 ## Sampling streams and fork modes

@@ -46,10 +46,19 @@ if(BUILD_TESTING)
   target_link_libraries(branchforge_golden_tests PRIVATE branchforge Threads::Threads)
   add_test(NAME branchforge_golden_tests COMMAND branchforge_golden_tests)
 
-  add_executable(branchforge_sampler_kernel_tests tests/sampler_kernel_tests.cpp)
+  # tests/sampler_reference_0_4.cpp is the 0.4.0 kernel, frozen as an oracle.
+  add_executable(branchforge_sampler_kernel_tests tests/sampler_kernel_tests.cpp
+    tests/sampler_reference_0_4.cpp)
   target_link_libraries(branchforge_sampler_kernel_tests PRIVATE branchforge)
   target_include_directories(branchforge_sampler_kernel_tests PRIVATE src)
   add_test(NAME branchforge_sampler_kernel_tests COMMAND branchforge_sampler_kernel_tests)
+
+  add_executable(branchforge_sampler_differential_tests
+    tests/sampler_differential_tests.cpp tests/sampler_reference_0_4.cpp)
+  target_link_libraries(branchforge_sampler_differential_tests PRIVATE branchforge)
+  target_include_directories(branchforge_sampler_differential_tests PRIVATE src)
+  add_test(NAME branchforge_sampler_differential_tests
+    COMMAND branchforge_sampler_differential_tests)
 
   # allocation_tracker.cpp replaces the global allocation functions for this
   # executable only, except in a ThreadSanitizer build, where it replaces

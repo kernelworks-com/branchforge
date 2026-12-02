@@ -454,20 +454,34 @@ describe the recorded commit only.
 ## Sampling kernel timing
 
 This is a separate measurement, not part of `branchforge_benchmark` and not
-of the recorded run above. One run on an Apple M2 Pro, Apple Clang 17, `-O3`:
-the time the internal sampling kernel takes to choose one token from a logit
-vector, per sampled token, with temperature 0.8 in every column except
-greedy:
+of the recorded run above. One run on an Apple M2 Pro (on battery), Apple
+Clang 17, `-O3`: the time the internal sampling kernel takes to choose one
+token from a logit vector, per sampled token, with temperature 0.8 in every
+column except greedy. Logits are bell-shaped (standard deviation about 3.5);
+each figure is the median of seven batches after a warm-up batch. The 0.4.0
+routine and the current kernel ran in the same process on the same inputs,
+the current kernel reusing its working memory between tokens as
+`sample_and_advance` does:
 
-| Vocabulary | Greedy | T > 0 | top-k 40 | top-p 0.9 |
-|---|---|---|---|---|
-| 128 | 0.17 µs | 2.0 µs | 1.5 µs | 3.7 µs |
-| 32k | 38 µs | 381 µs | 302 µs | 2.85 ms |
-| 131k | 154 µs | 1.53 ms | 0.91 ms | 13.1 ms |
+| Vocabulary | Kernel | Greedy | T > 0 | top-k 40 | top-p 0.9 |
+|---|---|---|---|---|---|
+| 128 | 0.4.0 | 0.21 µs | 1.8 µs | 1.4 µs | 3.5 µs |
+| 128 | current | 0.17 µs | 1.4 µs | 1.3 µs | 2.8 µs |
+| 32k | 0.4.0 | 39 µs | 397 µs | 330 µs | 2.71 ms |
+| 32k | current | 39 µs | 350 µs | 90 µs | 422 µs |
+| 131k | 0.4.0 | 154 µs | 1.58 ms | 1.16 ms | 12.2 ms |
+| 131k | current | 153 µs | 1.40 ms | 0.33 ms | 1.68 ms |
 
-Top-p sorts all candidates and is not optimised. The figures cover only the
-choice of a token, not the model computation or the rest of
-`sample_and_advance`.
+The two kernels choose the same token for every input. The current one finds
+the top-p cut with a histogram instead of sorting all candidates and keeps
+top-k up to 4096 in a bounded heap; T > 0 without filters still computes every
+weight and is only slightly faster. Its working memory is at most 12 bytes
+per vocabulary entry plus 96 KiB (about 1.6 MiB at 131k). With fresh working
+memory for every token the figures were within 4% of the current row. An
+earlier run of the 0.4.0 kernel, with logits of unrecorded shape, measured
+0.91 ms rather than 1.16 ms for top-k 40 at 131k; the other 0.4.0 figures
+agreed within about 20%. The figures cover only the choice of a token, not
+the model computation or the rest of `sample_and_advance`.
 
 ## Limits
 
