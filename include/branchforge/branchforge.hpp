@@ -100,6 +100,8 @@ enum class StorageMode { EagerCopy, Shared };
 struct Config {
   // The reference model consumes token IDs in [0, vocabulary_size).
   std::uint32_t vocabulary_size = 32;
+  // Number of 64-bit recurrent values; at least 1 and at most
+  // PTRDIFF_MAX / 8.
   std::size_t recurrent_width = 4;
   std::uint64_t max_position = 1'000'000;
   std::uint64_t model_revision = 1;
@@ -109,7 +111,8 @@ struct Config {
   // should leave this empty; the controls do not change model semantics.
   std::shared_ptr<class TestHooks> test_hooks;
   StorageMode storage_mode = StorageMode::Shared;
-  // Attention history is stored in fixed-size pages of this many tokens.
+  // Attention history is stored in fixed-size pages of this many tokens; at
+  // least 1 and at most PTRDIFF_MAX / 4.
   std::size_t attention_page_tokens = 16;
   // Upper bound on live attention-page, recurrent-buffer and window-buffer
   // bytes; 0 means unlimited. An operation that would exceed it fails with
@@ -365,6 +368,15 @@ class Snapshot {
   struct State;
 
   Snapshot() = default;
+  Snapshot(const Snapshot&) = default;
+  Snapshot(Snapshot&&) noexcept = default;
+  // A snapshot may outlive its Runtime. Assignment, reset() and the
+  // destructor release the previous state before the previous runtime
+  // context, because the state's storage is accounted in that context and
+  // this handle may be the last one holding it.
+  Snapshot& operator=(const Snapshot& other) noexcept;
+  Snapshot& operator=(Snapshot&& other) noexcept;
+  ~Snapshot() = default;
 
   [[nodiscard]] bool valid() const noexcept { return state_ != nullptr; }
   [[nodiscard]] std::uint64_t id() const noexcept { return id_; }
@@ -378,6 +390,7 @@ class Snapshot {
            std::uint64_t id)
       : context_(std::move(context)), state_(std::move(state)), id_(id) {}
 
+  // Declared before state_, so the destructor releases it after state_.
   std::shared_ptr<const RuntimeContext> context_;
   std::shared_ptr<const State> state_;
   std::uint64_t id_ = 0;
@@ -419,6 +432,11 @@ class Branch {
   void abandon_noexcept() noexcept;
 };
 
+// Every member function that returns a Result reports failure as an error and
+// does not throw. Allocation failure is reported as ResourceExhausted, and an
+// unexpected exception from the implementation or a model backend as
+// InternalFailure. When even the error message cannot be allocated, the error
+// is returned with an empty message.
 class Runtime {
  public:
   Runtime();
@@ -442,6 +460,8 @@ class Runtime {
   Runtime& operator=(const Runtime&) = delete;
   ~Runtime();
 
+  // The runtime's configuration. A moved-from runtime returns a
+  // default-constructed Config.
   [[nodiscard]] const Config& config() const noexcept;
 
   // A root snapshot starts at position zero with empty attention and recurrent

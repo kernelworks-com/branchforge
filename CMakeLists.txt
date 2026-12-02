@@ -59,6 +59,13 @@ if(BUILD_TESTING)
   # The tests use the internal kernel as an oracle and a test backend.
   target_include_directories(branchforge_sampler_tests PRIVATE src)
   add_test(NAME branchforge_sampler_tests COMMAND branchforge_sampler_tests)
+
+  # Injects allocation failures through the same replacement allocation
+  # functions.
+  add_executable(branchforge_allocation_failure_tests
+    tests/allocation_failure_tests.cpp tests/allocation_tracker.cpp)
+  target_link_libraries(branchforge_allocation_failure_tests PRIVATE branchforge Threads::Threads)
+  add_test(NAME branchforge_allocation_failure_tests COMMAND branchforge_allocation_failure_tests)
 endif()
 
 install(TARGETS branchforge

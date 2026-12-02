@@ -32,6 +32,13 @@ constexpr std::uint64_t kRecurrentModulus = 1'000'000'007ULL;
 constexpr std::uint64_t kPositionMix = 0x517cc1b727220a95ULL;
 constexpr std::uint64_t kWindowMix = 0xd6e8feb86659fd93ULL;
 constexpr std::size_t kMaxWindowTokens = std::size_t{1} << 20U;
+// Element counts up to PTRDIFF_MAX / sizeof(element) are within
+// std::vector::max_size(), so a vector of that many elements can only fail
+// to allocate (std::bad_alloc), never throw std::length_error.
+constexpr std::size_t kMaxRecurrentWidth = static_cast<std::size_t>(
+    std::numeric_limits<std::ptrdiff_t>::max() / sizeof(std::int64_t));
+constexpr std::size_t kMaxAttentionPageTokens = static_cast<std::size_t>(
+    std::numeric_limits<std::ptrdiff_t>::max() / sizeof(TokenId));
 
 std::uint64_t splitmix64(std::uint64_t value) noexcept {
   value += kMixConstant;
@@ -40,8 +47,42 @@ std::uint64_t splitmix64(std::uint64_t value) noexcept {
   return value ^ (value >> 31U);
 }
 
-Error make_error(ErrorCode code, std::string message) {
-  return Error{code, std::move(message)};
+// The calls that return a Result never throw, including when memory runs
+// out. An error whose message cannot be allocated is reported with an empty
+// message rather than not at all.
+Error make_error(ErrorCode code, const char* message) noexcept {
+  Error error{code, {}};
+  try {
+    error.message = message;
+  } catch (...) {
+    // Reported without a message.
+  }
+  return error;
+}
+
+// `prefix` followed by `detail`, as far as it can be allocated.
+Error make_error(ErrorCode code,
+                 const char* prefix,
+                 const char* detail) noexcept {
+  Error error = make_error(code, prefix);
+  try {
+    error.message += detail;
+  } catch (...) {
+    // Reported with the prefix only.
+  }
+  return error;
+}
+
+// A copy of an error returned by an internal step, to be returned by a
+// public call.
+Error copy_error(const Error& error) noexcept {
+  Error copy{error.code, {}};
+  try {
+    copy.message = error.message;
+  } catch (...) {
+    // Reported without a message.
+  }
+  return copy;
 }
 
 }  // namespace
@@ -696,61 +737,68 @@ const char* to_string(ErrorCode code) noexcept {
   return "unknown";
 }
 
+// The state's storage blocks report their release to the ledger in the
+// runtime context, and a snapshot may hold the last reference to that
+// context after its Runtime is gone. Every way of letting go of a state
+// therefore releases the state before the context: reset() explicitly, the
+// destructor by member order, and assignment by building the new value in a
+// temporary, swapping, and letting the temporary's destructor release the old
+// value. The swap also makes self-assignment harmless.
 void Snapshot::reset() noexcept {
-  context_.reset();
   state_.reset();
+  context_.reset();
   id_ = 0;
+}
+
+Snapshot& Snapshot::operator=(const Snapshot& other) noexcept {
+  Snapshot copy(other);
+  context_.swap(copy.context_);
+  state_.swap(copy.state_);
+  std::swap(id_, copy.id_);
+  return *this;
+}
+
+Snapshot& Snapshot::operator=(Snapshot&& other) noexcept {
+  Snapshot moved(std::move(other));
+  context_.swap(moved.context_);
+  state_.swap(moved.state_);
+  std::swap(id_, moved.id_);
+  return *this;
 }
 
 namespace {
 
-bool valid_config(const Config& config, std::string* reason) {
+// The reason `config` is invalid, or null if it is valid.
+const char* config_error(const Config& config) noexcept {
   if (config.vocabulary_size == 0) {
-    if (reason != nullptr) {
-      *reason = "vocabulary_size must be greater than zero";
-    }
-    return false;
+    return "vocabulary_size must be greater than zero";
   }
   if (config.recurrent_width == 0) {
-    if (reason != nullptr) {
-      *reason = "recurrent_width must be greater than zero";
-    }
-    return false;
+    return "recurrent_width must be greater than zero";
+  }
+  if (config.recurrent_width > kMaxRecurrentWidth) {
+    return "recurrent_width must be at most PTRDIFF_MAX / 8";
   }
   if (config.adapter_id.empty()) {
-    if (reason != nullptr) {
-      *reason = "adapter_id must not be empty";
-    }
-    return false;
+    return "adapter_id must not be empty";
   }
   if (config.storage_mode != StorageMode::EagerCopy &&
       config.storage_mode != StorageMode::Shared) {
-    if (reason != nullptr) {
-      *reason = "storage_mode must be EagerCopy or Shared";
-    }
-    return false;
+    return "storage_mode must be EagerCopy or Shared";
   }
   if (config.async_worker_threads == 0) {
-    if (reason != nullptr) {
-      *reason = "async_worker_threads must be at least 1";
-    }
-    return false;
+    return "async_worker_threads must be at least 1";
   }
-  if (config.attention_page_tokens == 0 ||
-      config.attention_page_tokens >
-          std::numeric_limits<std::size_t>::max() / sizeof(TokenId)) {
-    if (reason != nullptr) {
-      *reason = "attention_page_tokens must be greater than zero";
-    }
-    return false;
+  if (config.attention_page_tokens == 0) {
+    return "attention_page_tokens must be greater than zero";
+  }
+  if (config.attention_page_tokens > kMaxAttentionPageTokens) {
+    return "attention_page_tokens must be at most PTRDIFF_MAX / 4";
   }
   if (config.window_tokens > kMaxWindowTokens) {
-    if (reason != nullptr) {
-      *reason = "window_tokens must be at most 1048576";
-    }
-    return false;
+    return "window_tokens must be at most 1048576";
   }
-  return true;
+  return nullptr;
 }
 
 std::shared_ptr<detail::TokenPage> allocate_page(RuntimeContext& context) {
@@ -1086,8 +1134,47 @@ class ReferenceStage {
     attention_.new_pages.push_back(std::move(page));
   }
 
+  // Whether the published `block` is referenced only by this branch, so that
+  // this advance may write it in place at its commit.
+  //
+  // use_count() == 1 alone is not enough. It is a relaxed load: it shows
+  // that every other owner has released its reference, but it orders
+  // nothing. Another thread may have read the block through a snapshot (for
+  // example inspect(snapshot)) and then dropped that snapshot, with no mutex
+  // in common with this advance, and without an ordering those reads and the
+  // in-place writes below would be a data race.
+  //
+  // Taking a second reference and dropping it again provides the ordering.
+  // In the standard libraries the reference count is changed only by
+  // read-modify-write operations: relaxed increments, and acquire-release
+  // decrements (the decrement must order every owner's use before the
+  // deleter). An earlier owner's releasing decrement therefore heads a
+  // release sequence that contains every later change of the count,
+  // including the increment of the copy below; the copy's decrement is an
+  // acquire that reads that increment, so it synchronizes with the earlier
+  // owner's release. Everything the earlier owner did before releasing its
+  // reference then happens before everything this advance does afterwards.
+  // No other reference can appear meanwhile: while the branch is Advancing
+  // only it can copy the reference, so the count can only fall. A bare
+  // acquire fence after use_count() would rely on use_count() being an
+  // atomic load, which the standard does not specify, and ThreadSanitizer
+  // does not model fences, so it would still report the race.
+  //
+  // Attention pages need no such step: an exclusive tail page is written
+  // only at slots at or beyond the published position, which no other state
+  // has read (see TokenPage).
+  template <typename Block>
+  [[nodiscard]] static bool exclusively_owned(
+      const std::shared_ptr<Block>& block) noexcept {
+    if (block.use_count() != 1) {
+      return false;
+    }
+    const std::shared_ptr<Block> acquire = block;
+    return true;
+  }
+
   void begin_recurrent() noexcept {
-    recurrent_.exclusive = published_.recurrent.use_count() == 1;
+    recurrent_.exclusive = exclusively_owned(published_.recurrent);
   }
 
   void begin_window() noexcept {
@@ -1098,7 +1185,7 @@ class ReferenceStage {
     window_.start = position_;
     // As for the other components, owner counts can only fall while this
     // branch is Advancing.
-    window_.exclusive = published_.window.use_count() == 1;
+    window_.exclusive = exclusively_owned(published_.window);
   }
 
   // Called before the first token is applied.
@@ -1309,8 +1396,7 @@ Branch& Branch::operator=(Branch&& other) noexcept {
 Runtime::Runtime() : Runtime(Config{}) {}
 
 Runtime::Runtime(Config config) {
-  std::string reason;
-  if (!valid_config(config, &reason)) {
+  if (const char* reason = config_error(config)) {
     throw std::invalid_argument(reason);
   }
   context_ = std::make_shared<RuntimeContext>(std::move(config));
@@ -1336,19 +1422,32 @@ Runtime& Runtime::operator=(Runtime&& other) noexcept {
 }
 
 Result<Runtime> Runtime::create(Config config) {
-  std::string reason;
-  if (!valid_config(config, &reason)) {
-    return make_error(ErrorCode::InvalidArgument, std::move(reason));
+  if (const char* reason = config_error(config)) {
+    return make_error(ErrorCode::InvalidArgument, reason);
   }
   try {
     return Runtime(std::make_shared<RuntimeContext>(std::move(config)));
   } catch (const std::bad_alloc&) {
     return make_error(ErrorCode::ResourceExhausted,
                       "unable to allocate runtime context");
+  } catch (const std::exception& exception) {
+    return make_error(ErrorCode::InternalFailure,
+                      "unable to create runtime: ", exception.what());
+  } catch (...) {
+    return make_error(ErrorCode::InternalFailure, "unable to create runtime");
   }
 }
 
-const Config& Runtime::config() const noexcept { return context_->config; }
+const Config& Runtime::config() const noexcept {
+  if (!context_) {
+    // A moved-from runtime has no context. The default Config allocates
+    // nothing (its adapter_id fits in the string's inline buffer), so this
+    // initialization cannot throw.
+    static const Config empty;
+    return empty;
+  }
+  return context_->config;
+}
 
 Result<Snapshot> Runtime::root_snapshot() const {
   if (!context_) {
@@ -1363,7 +1462,7 @@ Result<Snapshot> Runtime::root_snapshot() const {
     if (context_->backend) {
       auto backend_state = context_->backend->make_root();
       if (!backend_state) {
-        return backend_state.error();
+        return copy_error(backend_state.error());
       }
       auto state = std::make_shared<Snapshot::State>();
       state->backend = std::move(backend_state).value();
@@ -1377,6 +1476,13 @@ Result<Snapshot> Runtime::root_snapshot() const {
   } catch (const std::bad_alloc&) {
     return make_error(ErrorCode::ResourceExhausted,
                       "unable to allocate root snapshot state");
+  } catch (const std::exception& exception) {
+    return make_error(ErrorCode::InternalFailure,
+                      "unable to create root snapshot state: ",
+                      exception.what());
+  } catch (...) {
+    return make_error(ErrorCode::InternalFailure,
+                      "unable to create root snapshot state");
   }
 }
 
@@ -1412,27 +1518,30 @@ Result<Branch> Runtime::fork(const Snapshot& snapshot,
                       "snapshot state has no split fork counter");
   }
 
-  std::uint64_t id = 0;
-  std::uint64_t generation = 0;
-  std::optional<std::uint64_t> forced_generation;
-  if (context_->config.test_hooks) {
-    forced_generation =
-        context_->config.test_hooks->consume_generation_override();
-    if (forced_generation && *forced_generation == 0) {
+  // A test hook that forces generation 0 is rejected, and used up, before
+  // any work. Any other forced generation is consumed only by the fork that
+  // takes it, below, once that fork can no longer fail.
+  const std::shared_ptr<TestHooks>& hooks = context_->config.test_hooks;
+  if (hooks) {
+    std::lock_guard lock(hooks->state_->mutex);
+    if (hooks->state_->generation_override == std::uint64_t{0}) {
+      hooks->state_->generation_override.reset();
       return make_error(ErrorCode::InvalidArgument,
                         "branch generation must be greater than zero");
     }
   }
 
-  // Build the branch's initial state before reserving a slot so a failed copy
-  // leaves the registry untouched. Shared mode only copies page references.
-  Snapshot::State initial_state;
+  // Build the branch's initial state and record before reserving a slot, so
+  // that a failed copy or allocation leaves the registry untouched. Shared
+  // mode only copies page references.
+  std::shared_ptr<Branch::Control> control;
   std::uint64_t copied_bytes = 0;
   try {
+    Snapshot::State initial_state;
     if (context_->backend) {
       auto backend_state = context_->backend->fork(*snapshot.state_->backend);
       if (!backend_state) {
-        return backend_state.error();
+        return copy_error(backend_state.error());
       }
       initial_state.position = source.position;
       initial_state.backend = std::move(backend_state).value();
@@ -1448,14 +1557,25 @@ Result<Branch> Runtime::fork(const Snapshot& snapshot,
     if (options.stream == StreamMode::Seed) {
       initial_state.sampling = SamplingStream{options.seed, 0, 0};
     }
+    // The slot id and generation are set once the slot is claimed.
+    control = std::make_shared<Branch::Control>(context_, 0, 0,
+                                                std::move(initial_state));
   } catch (const detail::BudgetExhausted&) {
     return make_error(ErrorCode::ResourceExhausted,
                       "memory budget exceeded by eager branch state");
   } catch (const std::bad_alloc&) {
     return make_error(ErrorCode::ResourceExhausted,
                       "unable to allocate branch state");
+  } catch (const std::exception& exception) {
+    return make_error(ErrorCode::InternalFailure,
+                      "unable to create branch state: ", exception.what());
+  } catch (...) {
+    return make_error(ErrorCode::InternalFailure,
+                      "unable to create branch state");
   }
 
+  std::uint64_t id = 0;
+  std::uint64_t generation = 0;
   try {
     std::lock_guard lock(context_->registry_mutex);
     while (context_->free_branch_head != RuntimeContext::kNoBranchSlot &&
@@ -1463,7 +1583,26 @@ Result<Branch> Runtime::fork(const Snapshot& snapshot,
       context_->free_branch_head =
           context_->branch_slots[context_->free_branch_head].next_free;
     }
-    if (context_->free_branch_head == RuntimeContext::kNoBranchSlot) {
+    const bool new_slot =
+        context_->free_branch_head == RuntimeContext::kNoBranchSlot;
+    if (new_slot &&
+        context_->branch_slots.size() == context_->branch_slots.capacity()) {
+      // Grow now, so that claiming the slot below cannot fail.
+      context_->branch_slots.reserve(
+          std::max<std::size_t>(4, 2 * context_->branch_slots.capacity()));
+    }
+    // Nothing below fails except the defensive check of a malformed forced
+    // generation, so the hook is consumed here.
+    std::optional<std::uint64_t> forced_generation;
+    if (hooks) {
+      forced_generation = hooks->consume_generation_override();
+      if (forced_generation == std::uint64_t{0}) {
+        // Armed again since the check above.
+        return make_error(ErrorCode::InvalidArgument,
+                          "branch generation must be greater than zero");
+      }
+    }
+    if (new_slot) {
       id = context_->branch_slots.size();
       context_->branch_slots.push_back({});
     } else {
@@ -1492,42 +1631,29 @@ Result<Branch> Runtime::fork(const Snapshot& snapshot,
   } catch (const std::bad_alloc&) {
     return make_error(ErrorCode::ResourceExhausted,
                       "unable to allocate a branch registry slot");
+  } catch (const std::exception& exception) {
+    return make_error(ErrorCode::InternalFailure,
+                      "unable to reserve a branch registry slot: ",
+                      exception.what());
   }
 
-  try {
-    auto control = std::make_shared<Branch::Control>(
-        context_, id, generation, std::move(initial_state));
-    // Nothing below can fail, so only successful forks take a split index.
-    // The branch is not visible to any other thread yet.
-    if (options.stream == StreamMode::Split) {
-      const std::uint64_t k =
-          source.split_forks->fetch_add(1, std::memory_order_relaxed);
-      control->state.sampling = detail::split_stream(source.sampling, k);
-    }
-    context_->ledger.record_copy(detail::CopyKind::Fork, copied_bytes);
-    return Branch(std::move(control), id, generation);
-  } catch (const std::bad_alloc&) {
-    std::lock_guard lock(context_->registry_mutex);
-    auto& slot = context_->branch_slots[id];
-    if (slot.active && slot.generation == generation) {
-      slot.active = false;
-      if (slot.generation == std::numeric_limits<std::uint64_t>::max()) {
-        slot.exhausted = true;
-        slot.next_free = RuntimeContext::kNoBranchSlot;
-      } else {
-        slot.next_free = context_->free_branch_head;
-        context_->free_branch_head = id;
-      }
-    }
-    return make_error(ErrorCode::ResourceExhausted,
-                      "unable to allocate eager branch state");
+  // Nothing below can fail, so only successful forks take a split index.
+  // The branch is not visible to any other thread yet.
+  control->id = id;
+  control->generation = generation;
+  if (options.stream == StreamMode::Split) {
+    const std::uint64_t k =
+        source.split_forks->fetch_add(1, std::memory_order_relaxed);
+    control->state.sampling = detail::split_stream(source.sampling, k);
   }
+  context_->ledger.record_copy(detail::CopyKind::Fork, copied_bytes);
+  return Branch(std::move(control), id, generation);
 }
 
 namespace {
 
-Error cancelled_error(const std::string& when) {
-  return make_error(ErrorCode::Cancelled, "advance cancelled " + when);
+Error cancelled_error(const char* when) noexcept {
+  return make_error(ErrorCode::Cancelled, "advance cancelled ", when);
 }
 
 }  // namespace
@@ -1750,8 +1876,8 @@ Result<AdvanceResult> detail::OperationRunner::execute(
     return make_error(ErrorCode::ResourceExhausted,
                       "unable to allocate the advanced branch state");
   } catch (const std::exception& exception) {
-    return make_error(ErrorCode::InternalFailure,
-                      std::string("advance failed: ") + exception.what());
+    return make_error(ErrorCode::InternalFailure, "advance failed: ",
+                      exception.what());
   } catch (...) {
     return make_error(ErrorCode::InternalFailure, "advance failed");
   }
@@ -1922,8 +2048,8 @@ Result<SampleResult> detail::OperationRunner::execute_sample(
     return make_error(ErrorCode::ResourceExhausted,
                       "unable to allocate the advanced branch state");
   } catch (const std::exception& exception) {
-    return make_error(ErrorCode::InternalFailure,
-                      std::string("sampling failed: ") + exception.what());
+    return make_error(ErrorCode::InternalFailure, "sampling failed: ",
+                      exception.what());
   } catch (...) {
     return make_error(ErrorCode::InternalFailure, "sampling failed");
   }
@@ -2049,7 +2175,7 @@ Result<AdvanceResult> Runtime::advance(Branch& branch,
                                        std::span<const TokenId> token_ids) const {
   auto begun = detail::OperationRunner::begin(context_, branch, token_ids);
   if (!begun) {
-    return begun.error();
+    return copy_error(begun.error());
   }
   const auto control = std::move(begun).value();
   auto result =
@@ -2063,7 +2189,7 @@ Result<SampleResult> Runtime::sample_and_advance(
     const SamplingConfig& config) const {
   auto begun = detail::OperationRunner::begin_sample(context_, branch, config);
   if (!begun) {
-    return begun.error();
+    return copy_error(begun.error());
   }
   const auto control = std::move(begun).value();
   auto result =
@@ -2096,7 +2222,7 @@ Result<Operation> detail::OperationRunner::submit(
   }
   auto begun = begin(context, branch, operation->tokens);
   if (!begun) {
-    return begun.error();
+    return copy_error(begun.error());
   }
   operation->control = std::move(begun).value();
 
@@ -2255,8 +2381,10 @@ Result<std::optional<Snapshot>> Runtime::discard_or_keep(
     return make_error(ErrorCode::ResourceExhausted,
                       "unable to publish the kept snapshot");
   } catch (const std::exception& exception) {
-    return make_error(ErrorCode::InternalFailure,
-                      std::string("branch finalization failed: ") + exception.what());
+    return make_error(ErrorCode::InternalFailure, "branch finalization failed: ",
+                      exception.what());
+  } catch (...) {
+    return make_error(ErrorCode::InternalFailure, "branch finalization failed");
   }
 }
 
@@ -2271,12 +2399,23 @@ Result<StateView> Runtime::inspect(const Snapshot& snapshot) const {
     return make_error(ErrorCode::WrongRuntime,
                       "snapshot belongs to a different runtime");
   }
-  if (context_->backend) {
-    StateView view = context_->backend->view(*snapshot.state_->backend);
-    view.sampling = snapshot.state_->sampling;
-    return view;
+  try {
+    if (context_->backend) {
+      StateView view = context_->backend->view(*snapshot.state_->backend);
+      view.sampling = snapshot.state_->sampling;
+      return view;
+    }
+    return view_of(*snapshot.state_, context_->config);
+  } catch (const std::bad_alloc&) {
+    return make_error(ErrorCode::ResourceExhausted,
+                      "unable to allocate the state view");
+  } catch (const std::exception& exception) {
+    return make_error(ErrorCode::InternalFailure,
+                      "unable to build the state view: ", exception.what());
+  } catch (...) {
+    return make_error(ErrorCode::InternalFailure,
+                      "unable to build the state view");
   }
-  return view_of(*snapshot.state_, context_->config);
 }
 
 Result<StateView> Runtime::inspect(const Branch& branch) const {
@@ -2309,12 +2448,23 @@ Result<StateView> Runtime::inspect(const Branch& branch) const {
   if (control->status != Branch::Control::Status::Ready) {
     return make_error(ErrorCode::Busy, "branch is not at a readable boundary");
   }
-  if (context_->backend) {
-    StateView view = context_->backend->view(*control->state.backend);
-    view.sampling = control->state.sampling;
-    return view;
+  try {
+    if (context_->backend) {
+      StateView view = context_->backend->view(*control->state.backend);
+      view.sampling = control->state.sampling;
+      return view;
+    }
+    return view_of(control->state, context_->config);
+  } catch (const std::bad_alloc&) {
+    return make_error(ErrorCode::ResourceExhausted,
+                      "unable to allocate the state view");
+  } catch (const std::exception& exception) {
+    return make_error(ErrorCode::InternalFailure,
+                      "unable to build the state view: ", exception.what());
+  } catch (...) {
+    return make_error(ErrorCode::InternalFailure,
+                      "unable to build the state view");
   }
-  return view_of(control->state, context_->config);
 }
 
 MemoryStats Runtime::memory_stats() const {
@@ -2342,9 +2492,8 @@ Result<Runtime> detail::RuntimeFactory::create(
     return make_error(ErrorCode::InvalidArgument,
                       "window_tokens is supported only by the reference model");
   }
-  std::string reason;
-  if (!valid_config(config, &reason)) {
-    return make_error(ErrorCode::InvalidArgument, std::move(reason));
+  if (const char* reason = config_error(config)) {
+    return make_error(ErrorCode::InvalidArgument, reason);
   }
   try {
     return Runtime(
@@ -2352,6 +2501,11 @@ Result<Runtime> detail::RuntimeFactory::create(
   } catch (const std::bad_alloc&) {
     return make_error(ErrorCode::ResourceExhausted,
                       "unable to allocate runtime context");
+  } catch (const std::exception& exception) {
+    return make_error(ErrorCode::InternalFailure,
+                      "unable to create runtime: ", exception.what());
+  } catch (...) {
+    return make_error(ErrorCode::InternalFailure, "unable to create runtime");
   }
 }
 

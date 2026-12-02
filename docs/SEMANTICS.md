@@ -5,7 +5,9 @@ This page states what the CPU reference runtime does today, as implemented in
 demonstrates it: synchronous behavior in
 [`tests/runtime_tests.cpp`](../tests/runtime_tests.cpp), asynchronous
 operations in [`tests/async_tests.cpp`](../tests/async_tests.cpp), sampling
-and fork stream modes in [`tests/sampler_tests.cpp`](../tests/sampler_tests.cpp). Rows marked
+and fork stream modes in [`tests/sampler_tests.cpp`](../tests/sampler_tests.cpp),
+allocation failure and size limits in
+[`tests/allocation_failure_tests.cpp`](../tests/allocation_failure_tests.cpp). Rows marked
 *code only* follow from the implementation but no test exercises them yet.
 Ownership and API notes are in the [technical reference](REFERENCE.md).
 
@@ -39,6 +41,15 @@ may reuse the slot with a higher generation, so the old handle stays stale.
 A `Snapshot` is *valid* or *empty* (default-constructed or after `reset()`).
 A valid snapshot is immutable. Copies share the same immutable state and id.
 
+`Snapshot`, `Branch` and `Operation` handles may outlive their `Runtime`.
+Destroying, resetting, copying, moving or assigning over such a handle
+afterwards is safe, including assignment through `Result` and
+`std::optional` and assignment of a handle of another runtime; the last
+handle frees the destroyed runtime's remaining storage
+(`test_snapshot_outlives_runtime`, `test_branch_outlives_runtime`,
+`test_operation_outlives_runtime`). Such a handle cannot be used with any
+other runtime (`WrongRuntime`).
+
 An `Operation` returned by `advance_async` reports one of these
 `OperationStatus` values:
 
@@ -60,7 +71,7 @@ before `status()` reports a final value or `wait()` returns. An empty
 |---|---|---|---|
 | — | `root_snapshot()` | New valid snapshot: position 0, empty attention history, recurrent state of `recurrent_width` zeros, RNG state `seed`, sampling stream (0, 0, 0), and with `window_tokens` W > 0 a ring of W zero entries (`window_state` empty). Each call gets a new id. | `test_independent_branches_and_keep`, `test_fork_stream_modes` |
 | valid snapshot | copy the `Snapshot` | Both handles valid, same id, same immutable state. | `test_independent_branches_and_keep` |
-| valid snapshot | `reset()` | Handle becomes empty (`valid()` false, `id()` 0). Other copies are unaffected. | *code only* |
+| valid snapshot | `reset()` | Handle becomes empty (`valid()` false, `id()` 0). Other copies are unaffected. Also after the runtime is destroyed. | `test_snapshot_outlives_runtime` |
 | valid snapshot | `fork(snapshot)` | New active branch, Ready, at the snapshot's boundary (storage is shared or copied depending on `Config::storage_mode`). Its sampling stream is the snapshot's next Split child, and the snapshot's split index grows by one. The snapshot, including `inspect(snapshot)`, is unchanged. | `test_independent_branches_and_keep`, `test_fork_stream_modes` |
 | valid snapshot | `fork(snapshot, options)` | As `fork(snapshot)`, with the stream chosen by `options.stream`: Split as above; Clone copies the snapshot's stream; Seed starts at (`options.seed`, 0, 0). Clone and Seed take no split index. | `test_fork_stream_modes`, `test_keep_restarts_counter` |
 | Ready | `advance(branch, tokens)`, n ≥ 1 valid tokens | Ready → Advancing → Ready. Exactly those tokens are applied in order; position grows by n. Returns the new position and `vocabulary_size` logits. Siblings and the source snapshot are unchanged. | `test_independent_branches_and_keep`, `test_full_state_and_logits_match_eager_reference` |
@@ -85,7 +96,7 @@ before `status()` reports a final value or `wait()` returns. An empty
 | any | `wait()` | Blocks until final, then returns the result (the error for Failed and Cancelled). Repeatable and callable from several threads; always the same result. | `test_operation_handle_rules` |
 | any | destroy or overwrite the `Operation` | The operation is not cancelled: it runs to its end and its result is dropped. | `test_dropped_operation_completes` |
 | Pending / Running | destroy the `Runtime`, or move-assign another runtime over it | Pending operations are cancelled; Running ones are cancelled at their next check unless already committed; then the worker threads are joined. Every `Operation` has a final result afterwards and stays usable. | `test_runtime_destroyed_with_operations`, `test_runtime_move_with_operations` |
-| Pending / Running | move-construct the `Runtime` | Operations continue under the new runtime object; the moved-from one returns `InvalidHandle`. | `test_runtime_move_with_operations` |
+| Pending / Running | move-construct the `Runtime` | Operations continue under the new runtime object; the moved-from one returns `InvalidHandle` from every call that returns a `Result`, a default-constructed `Config` from `config()`, and all-zero `memory_stats()`. | `test_runtime_move_with_operations`, `test_moved_from_runtime` |
 | Advancing | `inspect(snapshot)`, `fork(snapshot)`, `root_snapshot()`, `memory_stats()`, and every call on other branches | Unaffected; snapshots, including the one the branch was forked from, keep their state. | `test_siblings_and_snapshots_unaffected` |
 | finalized | slot reuse by a later `fork` | Same slot id, higher generation; the old handle still gets `StaleHandle`. | `test_independent_branches_and_keep` |
 | finalized at the maximum generation | later `fork` | The slot is retired and never reused; a fresh slot is allocated. | `test_generation_exhaustion_is_not_reused` |
@@ -105,14 +116,14 @@ first matching row determines the code.
 
 | Condition | `ErrorCode` | State after | Test |
 |---|---|---|---|
-| Runtime is moved-from | `InvalidHandle` | unchanged | *code only* |
+| Runtime is moved-from | `InvalidHandle` | unchanged | `test_moved_from_runtime` |
 | Branch handle is empty (default or moved-from) | `InvalidHandle` | unchanged | `test_checked_contexts_and_handles` |
 | Branch belongs to another runtime | `WrongRuntime` | unchanged | `test_checked_contexts_and_handles` |
 | Another call holds the branch, or an asynchronous operation on it is Pending or Running | `Busy` | unchanged; the in-flight call or operation completes normally | `test_busy_is_deterministic`, `require_busy` in `tests/async_tests.cpp`, `test_busy` in `tests/sampler_tests.cpp` |
 | Branch was kept or discarded (including after slot reuse) | `StaleHandle` | unchanged | `test_independent_branches_and_keep` |
 | Position plus token count would exceed `max_position` | `PositionLimit` | unchanged (checked before any token is applied) | `test_supplied_tokens_and_atomic_failures` |
 | A token ID is `>= vocabulary_size` | `InvalidToken` | unchanged (checked before any token is applied) | `test_supplied_tokens_and_atomic_failures` |
-| Allocation fails or `Config::max_live_state_bytes` would be exceeded while computing the new state | `ResourceExhausted` | unchanged; branch Ready at its prior boundary | `test_advance_failure_is_atomic_after_partial_candidate_update` |
+| Allocation fails or `Config::max_live_state_bytes` would be exceeded while computing the new state | `ResourceExhausted` | unchanged; branch Ready at its prior boundary; live storage at its pre-call figures; a retry gives the result of an uninterrupted run | `test_advance_failure_is_atomic_after_partial_candidate_update`, `sweep_public_calls` in `tests/allocation_failure_tests.cpp` |
 | Any other exception while computing | `InternalFailure` | unchanged; branch Ready at its prior boundary | *code only* |
 
 The new state is computed on a private copy and published only on success, so
@@ -133,8 +144,9 @@ The remaining rows are returned by the call or by `Operation::wait`:
 | An advance or other call holds the branch | call | `Busy` | unchanged | `require_busy` in `tests/async_tests.cpp` |
 | Branch was kept or discarded | call | `StaleHandle` | unchanged | `test_operation_handle_rules` |
 | Position limit, invalid token | call | `PositionLimit`, `InvalidToken` | unchanged | `test_operation_handle_rules` |
-| No worker thread can be started, or the operation cannot be allocated or queued | call | `ResourceExhausted` | unchanged | *code only* |
-| Allocation fails or the memory budget would be exceeded | `wait` | `ResourceExhausted` | branch Ready at its prior boundary | `test_budget_exhaustion_is_fail_fast`, `test_injected_failure_rolls_back` |
+| The operation cannot be allocated or queued, or a worker thread cannot be allocated | call | `ResourceExhausted` | unchanged | `sweep_async` in `tests/allocation_failure_tests.cpp` |
+| No worker thread can be started (the system refuses the thread) | call | `ResourceExhausted` | unchanged | *code only* |
+| Allocation fails or the memory budget would be exceeded | `wait` | `ResourceExhausted` | branch Ready at its prior boundary | `test_budget_exhaustion_is_fail_fast`, `test_injected_failure_rolls_back`, `sweep_async` in `tests/allocation_failure_tests.cpp` |
 | Cancelled before the commit | `wait` | `Cancelled` | branch Ready at its prior boundary | `test_cancel_at_every_lifecycle_point`, `test_cancel_pending_operation` |
 | Runtime destroyed or move-assigned over before the commit | `wait` | `Cancelled` | branch Ready at its prior boundary (no runtime handle can use it any more) | `test_runtime_destroyed_with_operations` |
 | Any other exception while computing | `wait` | `InternalFailure` | branch Ready at its prior boundary | *code only* |
@@ -158,7 +170,7 @@ never holds more operations than there are live branches.
 | A stop token `>= vocabulary_size` | `InvalidToken` | unchanged | `test_validation` |
 | `max_tokens >= 1` on a model-backend state without logits (llama.cpp at position 0) | `InvalidArgument` | unchanged | `test_backend_streams_and_defaults`; `test_generation_stop_tokens_and_zero` in `tests/llama_cpp_tests.cpp` |
 | Position plus `max_tokens` would exceed `max_position`, even if a stop token would end the call earlier | `PositionLimit` | unchanged (checked before sampling) | `test_validation` |
-| Allocation fails or `Config::max_live_state_bytes` would be exceeded while feeding a token | `ResourceExhausted` | unchanged, including the sampling stream; a retry gives the identical result | `test_failure_atomicity`, `test_budget_failure_mid_generation` |
+| Allocation fails or `Config::max_live_state_bytes` would be exceeded while feeding a token | `ResourceExhausted` | unchanged, including the sampling stream; a retry gives the identical result | `test_failure_atomicity`, `test_budget_failure_mid_generation`, `sweep_public_calls` in `tests/allocation_failure_tests.cpp` |
 | Logits from a model backend contain NaN or +inf, or no finite value | `InternalFailure` | unchanged, including the sampling stream | `test_backend_generation` |
 | Any other exception while computing | `InternalFailure` | unchanged | *code only* |
 
@@ -171,7 +183,7 @@ before a failure are not reported. There is no asynchronous form, so no
 | Call and condition | Result | Test |
 |---|---|---|
 | `wait()` on an empty handle | `InvalidHandle` | `test_operation_handle_rules` |
-| `wait()` when the result cannot be copied | `ResourceExhausted`; a later `wait()` can succeed | *code only* |
+| `wait()` when the result cannot be copied | `ResourceExhausted`; a later `wait()` can succeed | `test_wait_copy_failure` in `tests/allocation_failure_tests.cpp` |
 | `status()` on an empty handle | `Failed` | `test_operation_handle_rules` |
 | `cancel()` on an empty or finished handle | no effect | `test_operation_handle_rules`, `test_runtime_destroyed_with_operations` |
 
@@ -179,13 +191,13 @@ before a failure are not reported. There is no asynchronous form, so no
 
 | Condition | `ErrorCode` | State after | Test |
 |---|---|---|---|
-| Runtime is moved-from | `InvalidHandle` | unchanged | *code only* |
+| Runtime is moved-from | `InvalidHandle` | unchanged | `test_moved_from_runtime` |
 | `decision` is neither `Keep` nor `Discard` | `InvalidArgument` | unchanged; handle stays valid | `test_invalid_decision_is_atomic` |
 | Branch handle is empty | `InvalidHandle` | unchanged | *code only* |
 | Branch belongs to another runtime | `WrongRuntime` | unchanged | *code only* |
 | Another call holds the branch, or an asynchronous operation on it is Pending or Running | `Busy` | unchanged | `require_busy` and `test_keep_discard_race` in `tests/async_tests.cpp` |
 | Branch was already kept or discarded | `StaleHandle` | unchanged | `test_duplicate_finalization_is_rejected` |
-| KEEP cannot allocate the snapshot | `ResourceExhausted` | branch stays Ready and valid with the same state; a retry can succeed. One snapshot id is consumed. | `test_keep_failure_is_atomic` |
+| KEEP cannot allocate the snapshot | `ResourceExhausted` | branch stays Ready and valid with the same state; a retry can succeed. One snapshot id is consumed. | `test_keep_failure_is_atomic`, `sweep_public_calls` in `tests/allocation_failure_tests.cpp` |
 | Any other exception during finalization | `InternalFailure` | branch stays Ready | *code only* |
 
 KEEP on a branch that another call holds returns `Busy`; it never guesses a
@@ -207,9 +219,10 @@ no split index.
 | `options.stream` is not Split, Clone or Seed | `InvalidArgument` | unchanged | `test_fork_stream_modes` |
 | `options.seed` is nonzero and `options.stream` is not Seed | `InvalidArgument` | unchanged | `test_fork_stream_modes` |
 | The snapshot state has no split counter (an internal fault; Split only) | `InternalFailure` | unchanged | *code only* |
-| A test hook forces generation 0 | `InvalidArgument` | unchanged | `test_failed_fork_takes_no_index` |
-| Branch state cannot be allocated or copied (EagerCopy), or `max_live_state_bytes` would be exceeded | `ResourceExhausted` | no branch created | `test_failed_fork_takes_no_index` |
-| Registry slot cannot be allocated | `ResourceExhausted` | no branch created; a claimed slot is returned | *code only* |
+| A test hook forces generation 0 | `InvalidArgument` | unchanged; the forced generation is used up | `test_failed_fork_takes_no_index` |
+| Branch state or record cannot be allocated or copied, or `max_live_state_bytes` would be exceeded (EagerCopy) | `ResourceExhausted` | no branch created; a forced generation (test hook) stays armed for the next fork | `test_failed_fork_takes_no_index`; `test_generation_hook_survives_failed_fork` in `tests/runtime_tests.cpp` and in `tests/allocation_failure_tests.cpp`; `sweep_public_calls` |
+| Registry slot cannot be allocated | `ResourceExhausted` | no branch created and no slot claimed | `sweep_public_calls` in `tests/allocation_failure_tests.cpp` |
+| Any other exception (a model backend) | `InternalFailure` | no branch created | *code only* |
 
 ### `inspect`, `root_snapshot` and `Runtime::create`
 
@@ -221,17 +234,37 @@ no split index.
 | `inspect(branch)` from another runtime | `WrongRuntime` | *code only* |
 | `inspect(branch)` while another call holds the branch (including a concurrent `inspect`) or an asynchronous operation on it is Pending or Running | `Busy` | `require_busy` in `tests/async_tests.cpp` |
 | `inspect(branch)` after KEEP or DISCARD | `StaleHandle` | `test_independent_branches_and_keep` |
-| `root_snapshot()` on a moved-from runtime | `InvalidHandle` | *code only* |
-| `root_snapshot()` cannot allocate | `ResourceExhausted` | *code only* |
+| `inspect` cannot allocate the view | `ResourceExhausted` | `sweep_public_calls` in `tests/allocation_failure_tests.cpp` |
+| `inspect` meets any other exception (a model backend) | `InternalFailure` | *code only* |
+| `root_snapshot()` on a moved-from runtime | `InvalidHandle` | `test_moved_from_runtime` |
+| `root_snapshot()` cannot allocate, or `max_live_state_bytes` would be exceeded | `ResourceExhausted` | `test_oversized_config` and `sweep_public_calls` in `tests/allocation_failure_tests.cpp`; `test_budget_exhaustion_eager_fork_and_keep` in `tests/storage_tests.cpp` |
+| `root_snapshot()` meets any other exception (a model backend) | `InternalFailure` | *code only* |
 | `Runtime::create` with `vocabulary_size == 0` | `InvalidArgument` | `test_checked_contexts_and_handles` |
-| `Runtime::create` with `recurrent_width == 0` or an empty `adapter_id` | `InvalidArgument` | *code only* |
+| `Runtime::create` with `recurrent_width == 0` or an empty `adapter_id` | `InvalidArgument` | `test_oversized_config` in `tests/allocation_failure_tests.cpp` |
+| `Runtime::create` with `recurrent_width` above `PTRDIFF_MAX / 8` or `attention_page_tokens` above `PTRDIFF_MAX / 4` | `InvalidArgument` | `test_oversized_config` in `tests/allocation_failure_tests.cpp` |
 | `Runtime::create` with `async_worker_threads == 0` | `InvalidArgument` | `test_operation_handle_rules` |
-| `Runtime::create` with `window_tokens` above 2^20 | `InvalidArgument` | *code only* |
+| `Runtime::create` with `window_tokens` above 2^20 | `InvalidArgument` | `test_storage_config_validation` in `tests/storage_tests.cpp`, `test_oversized_config` |
+| `Runtime::create` cannot allocate the runtime | `ResourceExhausted` | `sweep_public_calls` in `tests/allocation_failure_tests.cpp` |
 | A model-backend runtime created with a nonzero `window_tokens` (not reachable through `LlamaCppConfig`, which has no window field) | `InvalidArgument` | *code only* |
 
 The `Runtime(Config)` constructor throws `std::invalid_argument` for the same
-invalid configurations instead of returning an error (*code only*). Inspection
+invalid configurations instead of returning an error
+(`test_storage_config_validation`, `test_oversized_config`). Inspection
 never changes state.
+
+No call that returns a `Result` throws. Every allocation of
+`root_snapshot`, `fork`, `advance`, `sample_and_advance`, KEEP, DISCARD,
+`inspect`, `advance_async` (submission and worker) and `Runtime::create` is
+failed in turn, alone and together with every later allocation, in both
+storage modes with and without a window: the call returns
+`ResourceExhausted` or its normal result, leaves every branch and snapshot
+and the live figures of `memory_stats()` unchanged, and a retry equals an
+uninterrupted run. `Operation::wait` is swept the same way
+(`test_wait_copy_failure`). A rejected call keeps its error code when an
+allocation fails, except that `advance_async` allocates its operation before
+validating and may report `ResourceExhausted` instead; an error message that
+cannot be allocated is left empty (`sweep_public_calls`, `sweep_async`,
+`sweep_rejections` in `tests/allocation_failure_tests.cpp`).
 
 ## Not implemented
 
