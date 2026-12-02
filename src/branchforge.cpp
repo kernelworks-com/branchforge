@@ -696,10 +696,33 @@ const char* to_string(ErrorCode code) noexcept {
   return "unknown";
 }
 
+// The state's storage blocks report their release to the ledger in the
+// runtime context, and a snapshot may hold the last reference to that
+// context after its Runtime is gone. Every way of letting go of a state
+// therefore releases the state before the context: reset() explicitly, the
+// destructor by member order, and assignment by building the new value in a
+// temporary, swapping, and letting the temporary's destructor release the old
+// value. The swap also makes self-assignment harmless.
 void Snapshot::reset() noexcept {
-  context_.reset();
   state_.reset();
+  context_.reset();
   id_ = 0;
+}
+
+Snapshot& Snapshot::operator=(const Snapshot& other) noexcept {
+  Snapshot copy(other);
+  context_.swap(copy.context_);
+  state_.swap(copy.state_);
+  std::swap(id_, copy.id_);
+  return *this;
+}
+
+Snapshot& Snapshot::operator=(Snapshot&& other) noexcept {
+  Snapshot moved(std::move(other));
+  context_.swap(moved.context_);
+  state_.swap(moved.state_);
+  std::swap(id_, moved.id_);
+  return *this;
 }
 
 namespace {

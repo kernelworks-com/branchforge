@@ -365,6 +365,15 @@ class Snapshot {
   struct State;
 
   Snapshot() = default;
+  Snapshot(const Snapshot&) = default;
+  Snapshot(Snapshot&&) noexcept = default;
+  // A snapshot may outlive its Runtime. Assignment, reset() and the
+  // destructor release the previous state before the previous runtime
+  // context, because the state's storage is accounted in that context and
+  // this handle may be the last one holding it.
+  Snapshot& operator=(const Snapshot& other) noexcept;
+  Snapshot& operator=(Snapshot&& other) noexcept;
+  ~Snapshot() = default;
 
   [[nodiscard]] bool valid() const noexcept { return state_ != nullptr; }
   [[nodiscard]] std::uint64_t id() const noexcept { return id_; }
@@ -378,6 +387,7 @@ class Snapshot {
            std::uint64_t id)
       : context_(std::move(context)), state_(std::move(state)), id_(id) {}
 
+  // Declared before state_, so the destructor releases it after state_.
   std::shared_ptr<const RuntimeContext> context_;
   std::shared_ptr<const State> state_;
   std::uint64_t id_ = 0;

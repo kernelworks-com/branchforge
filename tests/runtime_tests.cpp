@@ -425,6 +425,234 @@ void test_raii_releases_unfinalized_branch() {
           "RAII replacement cleanup failed");
 }
 
+// A configuration whose snapshots own every kind of storage block: attention
+// pages, a recurrent buffer and a window ring.
+Config lifetime_config() {
+  Config config = base_config();
+  config.window_tokens = 3;
+  return config;
+}
+
+// A snapshot kept from an advanced branch of a runtime that no longer
+// exists. The returned handle holds the last reference to that runtime's
+// context, so the context, and with it the storage ledger, lives exactly as
+// long as the handle.
+Snapshot orphan_snapshot() {
+  Runtime runtime(lifetime_config());
+  const Snapshot root = runtime.root_snapshot().value();
+  Branch branch = runtime.fork(root).value();
+  const std::array<TokenId, 5> tokens{1, 2, 3, 4, 5};
+  require(runtime.advance(branch, tokens), "orphan snapshot advance failed");
+  auto kept = runtime.discard_or_keep(branch, BranchDecision::Keep);
+  require(kept && kept.value().has_value(), "orphan snapshot KEEP failed");
+  return *kept.value();
+}
+
+// A Snapshot may outlive its Runtime. Releasing it in any way must release
+// its state before the runtime context that accounts for the state's
+// storage. Before the fix, each case below released the context first and
+// then freed storage blocks into the destroyed ledger (use-after-free, seen
+// as an AddressSanitizer report or a "mutex lock failed" termination).
+void test_snapshot_outlives_runtime() {
+  {
+    Snapshot snapshot = orphan_snapshot();
+    require(snapshot.valid() && snapshot.id() != 0, "orphan snapshot invalid");
+    snapshot.reset();
+    require(!snapshot.valid() && snapshot.id() == 0,
+            "reset did not empty the orphan snapshot");
+    snapshot.reset();
+  }
+  {
+    // Copy-assign over the last holder of a runtime context.
+    Snapshot target = orphan_snapshot();
+    const Snapshot source = orphan_snapshot();
+    target = source;
+    require(target.valid() && target.id() == source.id(),
+            "copy-assignment did not copy the snapshot");
+    const Snapshot empty;
+    target = empty;
+    require(!target.valid(), "copy-assigning an empty snapshot");
+  }
+  {
+    // Move-assign over the last holder, from a snapshot and from an empty
+    // handle.
+    Snapshot target = orphan_snapshot();
+    Snapshot source = orphan_snapshot();
+    const std::uint64_t source_id = source.id();
+    target = std::move(source);
+    require(target.valid() && target.id() == source_id,
+            "move-assignment did not move the snapshot");
+    target = Snapshot{};
+    require(!target.valid(), "move-assigning an empty snapshot");
+  }
+  {
+    Snapshot snapshot = orphan_snapshot();
+    const std::uint64_t id = snapshot.id();
+    Snapshot& alias = snapshot;
+    snapshot = alias;
+    require(snapshot.valid() && snapshot.id() == id,
+            "copy self-assignment changed the snapshot");
+    snapshot = std::move(alias);
+    require(snapshot.valid() && snapshot.id() == id,
+            "move self-assignment changed the snapshot");
+    snapshot.reset();
+  }
+  {
+    // Assignment through the library's Result and std::optional, which
+    // assign the contained Snapshot.
+    branchforge::Result<Snapshot> result =
+        branchforge::Error{ErrorCode::InvalidHandle, ""};
+    {
+      Runtime runtime(lifetime_config());
+      result = runtime.root_snapshot();
+      require(result, "root snapshot into Result failed");
+    }
+    result = orphan_snapshot();
+    Runtime other(lifetime_config());
+    result = other.root_snapshot();
+    require(result && other.fork(result.value()),
+            "Result assignment from another runtime");
+
+    std::optional<Snapshot> optional = orphan_snapshot();
+    optional = orphan_snapshot();
+    optional = other.root_snapshot().value();
+    require(optional.has_value() && other.fork(*optional),
+            "optional assignment from another runtime");
+    optional = orphan_snapshot();
+    optional.reset();
+  }
+  {
+    // Cross-runtime assignment: the handle then belongs to the live runtime.
+    Runtime other(lifetime_config());
+    Snapshot snapshot = orphan_snapshot();
+    snapshot = other.root_snapshot().value();
+    auto branch = other.fork(snapshot);
+    require(branch, "fork after cross-runtime assignment failed");
+    snapshot = orphan_snapshot();
+    require_error(other.fork(snapshot), ErrorCode::WrongRuntime,
+                  "orphan snapshot used with another runtime");
+  }
+  {
+    // Handles in a container destroyed after their runtimes. erase() shifts
+    // the later elements down by move-assignment, over the last holder of
+    // the first runtime's context.
+    std::vector<Snapshot> snapshots;
+    snapshots.push_back(orphan_snapshot());
+    snapshots.push_back(orphan_snapshot());
+    snapshots.push_back(orphan_snapshot());
+    snapshots.erase(snapshots.begin());
+    snapshots.insert(snapshots.begin(), orphan_snapshot());
+    snapshots.front() = snapshots.back();
+    snapshots.clear();
+  }
+  {
+    // A snapshot and a branch of the same destroyed runtime, released in
+    // both orders.
+    for (const bool snapshot_last : {true, false}) {
+      Snapshot snapshot;
+      Branch branch;
+      {
+        Runtime runtime(lifetime_config());
+        snapshot = runtime.root_snapshot().value();
+        branch = runtime.fork(snapshot).value();
+        const std::array<TokenId, 3> tokens{6, 7, 8};
+        require(runtime.advance(branch, tokens), "mixed handles advance");
+      }
+      if (snapshot_last) {
+        branch = Branch{};
+        snapshot.reset();
+      } else {
+        snapshot.reset();
+        branch = Branch{};
+      }
+    }
+  }
+}
+
+// Branch handles hold their runtime context through the branch record, whose
+// state is declared after the context and is cleared before the record is
+// released, so they were already safe to release after the Runtime. Kept as
+// regression tests.
+void test_branch_outlives_runtime() {
+  const std::array<TokenId, 3> tokens{1, 2, 3};
+  {
+    std::optional<Branch> branch;
+    {
+      Runtime runtime(lifetime_config());
+      const Snapshot root = runtime.root_snapshot().value();
+      branch.emplace(runtime.fork(root).value());
+      require(runtime.advance(*branch, tokens), "branch advance failed");
+    }
+    branch.reset();
+  }
+  {
+    // Move-assign over the last holder, from a branch of a live runtime.
+    Branch branch;
+    {
+      Runtime runtime(lifetime_config());
+      const Snapshot root = runtime.root_snapshot().value();
+      branch = runtime.fork(root).value();
+      require(runtime.advance(branch, tokens), "branch advance failed");
+    }
+    Runtime other(lifetime_config());
+    const Snapshot other_root = other.root_snapshot().value();
+    branch = other.fork(other_root).value();
+    require(other.advance(branch, tokens), "advance after reassignment");
+    branch = Branch{};
+  }
+  {
+    std::vector<Branch> branches;
+    for (int index = 0; index < 3; ++index) {
+      Runtime runtime(lifetime_config());
+      const Snapshot root = runtime.root_snapshot().value();
+      branches.push_back(runtime.fork(root).value());
+      require(runtime.advance(branches.back(), tokens),
+              "container branch advance failed");
+    }
+    branches.erase(branches.begin());
+    branches.clear();
+  }
+}
+
+// An Operation may outlive its Runtime, as its header comment says; so may
+// the branch it advanced. Kept as regression tests.
+void test_operation_outlives_runtime() {
+  const std::array<TokenId, 4> tokens{1, 2, 3, 4};
+  {
+    branchforge::Operation operation;
+    Branch branch;
+    {
+      Runtime runtime(lifetime_config());
+      const Snapshot root = runtime.root_snapshot().value();
+      branch = runtime.fork(root).value();
+      operation = runtime.advance_async(branch, tokens).value();
+    }
+    const auto status = operation.status();
+    require(status == branchforge::OperationStatus::Succeeded ||
+                status == branchforge::OperationStatus::Cancelled,
+            "operation not final after its runtime was destroyed");
+    (void)operation.wait();
+    operation.cancel();
+    operation = branchforge::Operation{};
+    branch = Branch{};
+  }
+  {
+    // The branch handle is dropped while the operation may still run.
+    std::vector<branchforge::Operation> operations;
+    for (int index = 0; index < 3; ++index) {
+      Runtime runtime(lifetime_config());
+      const Snapshot root = runtime.root_snapshot().value();
+      Branch branch = runtime.fork(root).value();
+      operations.push_back(runtime.advance_async(branch, tokens).value());
+    }
+    operations.erase(operations.begin());
+    for (const auto& operation : operations) {
+      (void)operation.wait();
+    }
+    operations.clear();
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -446,6 +674,9 @@ int main() {
       test_move_assignment_releases_destination_slot();
       test_generation_exhaustion_is_not_reused();
       test_raii_releases_unfinalized_branch();
+      test_snapshot_outlives_runtime();
+      test_branch_outlives_runtime();
+      test_operation_outlives_runtime();
     } catch (const std::exception& exception) {
       std::cerr << "branchforge_tests (" << mode_name
                 << " storage): " << exception.what() << '\n';
