@@ -370,7 +370,10 @@ llama.cpp adapter, and GPU backends remain future work.
 Concurrent use is tested by running calls from several threads. CI runs the
 reference-model tests under ThreadSanitizer on Ubuntu 24.04 with Clang 18,
 each up to three times; that job is new and not yet a required check (see
-[CI details](../.github/CI.md)). Local ThreadSanitizer runs on macOS do not
+[CI details](../.github/CI.md)). That job skips the allocation-failure
+sweeps and the other checks that need the test allocation tracker, which
+does not work under ThreadSanitizer; they run in the other CI jobs. Local
+ThreadSanitizer runs on macOS do not
 report races inside `memmove` or `memcpy`, which the state copies use, so
 they cover less than the Linux job. The llama.cpp tests have had
 ThreadSanitizer only locally, a few times, on one Apple M2 Pro, with no

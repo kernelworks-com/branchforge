@@ -33,7 +33,19 @@ the reference-model tests (not the benchmark, which is single-threaded) and
 runs CTest with `TSAN_OPTIONS="halt_on_error=1 second_deadlock_stack=1"`, so
 the first report ends the test with a failure. Races depend on timing, so
 each test runs up to three times (`--repeat until-fail:3`), and a hung test
-is stopped after 300 seconds (`--timeout 300`). The job finds only races that
+is stopped after 300 seconds (`--timeout 300`). CTest runs with `--verbose`
+so that every test's own output is in the log.
+
+The test allocation tracker (`tests/allocation_tracker.cpp`) replaces the
+global allocation functions, which the ThreadSanitizer runtime defines
+itself; in a ThreadSanitizer build it replaces nothing and can neither
+observe nor fail allocations. Under ThreadSanitizer the allocation-failure
+sweeps, the other injected-failure checks, the oversized configurations at
+the size bound, and the largest-allocation check of the large `max_tokens`
+generations are therefore skipped. Each affected test prints a line
+"allocation tracking is not available in this build; skipped N checks" and
+still runs its other checks. Those checks run in the four other jobs, where
+the tests fail if the tracker does not work. The job finds only races that
 these test runs happen to exercise; a clean run is not a proof that there are
 none. The llama.cpp backend has had ThreadSanitizer only locally, a few times,
 on one Apple M2 Pro, with no reports.
@@ -104,7 +116,7 @@ cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=RelWithDebInfo \
 cmake --build build-tsan --parallel 2
 TSAN_OPTIONS="halt_on_error=1 second_deadlock_stack=1" \
   ctest --test-dir build-tsan --output-on-failure --no-tests=error \
-  --repeat until-fail:3 --timeout 300
+  --repeat until-fail:3 --timeout 300 --verbose
 ```
 
 The `sysctl` setting lasts until the next reboot. On macOS, drop the `sysctl`

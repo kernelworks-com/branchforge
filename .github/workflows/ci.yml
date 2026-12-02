@@ -134,12 +134,15 @@ jobs:
       # failure. Races depend on timing, so every test runs up to three times
       # and stops at its first failure. The per-test timeout ends a hung test
       # after 5 minutes instead of letting it use the whole job timeout.
+      # The test allocation tracker does not work under ThreadSanitizer, so
+      # the tests that need it print what they skipped; --verbose keeps
+      # those lines in the log of a passing run.
       - name: Test
         env:
           TSAN_OPTIONS: halt_on_error=1 second_deadlock_stack=1
         run: >-
           ctest --test-dir build --output-on-failure --no-tests=error
-          --repeat until-fail:3 --timeout 300
+          --repeat until-fail:3 --timeout 300 --verbose
   source-delivery:
     name: Test and deliver source archive
     needs: test
