@@ -1,5 +1,6 @@
 // Replacement global allocation functions that record the largest request
-// while tracking is on (see allocation_tracker.hpp).
+// while tracking is on and inject allocation failures on request (see
+// allocation_tracker.hpp).
 //
 // They are defined in this translation unit only, never inline or in a
 // header, so callers cannot see their bodies: a compiler that inlined them
@@ -13,7 +14,9 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <new>
 
 #include <stdlib.h>  // posix_memalign
@@ -34,13 +37,50 @@ void record(std::size_t size) noexcept {
   }
 }
 
+// Allocations still allowed to succeed before the injected failure, or -1
+// when no failure is armed.
+std::atomic<std::int64_t> g_remaining{-1};
+std::atomic<bool> g_persistent{false};
+std::atomic<bool> g_failed{false};
+std::atomic<std::size_t> g_size_limit{std::numeric_limits<std::size_t>::max()};
+
+// Whether this request must fail.
+bool inject_failure(std::size_t size) noexcept {
+  if (size > g_size_limit.load(std::memory_order_relaxed)) {
+    return true;
+  }
+  std::int64_t remaining = g_remaining.load(std::memory_order_relaxed);
+  while (remaining >= 0) {
+    if (remaining == 0) {
+      if (!g_persistent.load(std::memory_order_relaxed) &&
+          !g_remaining.compare_exchange_weak(remaining, -1,
+                                             std::memory_order_relaxed)) {
+        continue;
+      }
+      g_failed.store(true, std::memory_order_relaxed);
+      return true;
+    }
+    if (g_remaining.compare_exchange_weak(remaining, remaining - 1,
+                                          std::memory_order_relaxed)) {
+      return false;
+    }
+  }
+  return false;
+}
+
 void* allocate(std::size_t size) noexcept {
   record(size);
+  if (inject_failure(size)) {
+    return nullptr;
+  }
   return std::malloc(size == 0 ? 1 : size);
 }
 
 void* allocate_aligned(std::size_t size, std::align_val_t alignment) noexcept {
   record(size);
+  if (inject_failure(size)) {
+    return nullptr;
+  }
   std::size_t align = static_cast<std::size_t>(alignment);
   if (align < sizeof(void*)) {
     align = sizeof(void*);
@@ -78,6 +118,22 @@ void start_allocation_tracking() noexcept {
 std::size_t stop_allocation_tracking() noexcept {
   g_tracking.store(false, std::memory_order_seq_cst);
   return g_largest.load(std::memory_order_relaxed);
+}
+
+void fail_allocations_after(std::size_t skip, bool persistent) noexcept {
+  g_failed.store(false, std::memory_order_seq_cst);
+  g_persistent.store(persistent, std::memory_order_seq_cst);
+  g_remaining.store(static_cast<std::int64_t>(skip), std::memory_order_seq_cst);
+}
+
+bool disarm_allocation_failure() noexcept {
+  g_remaining.store(-1, std::memory_order_seq_cst);
+  g_persistent.store(false, std::memory_order_seq_cst);
+  return g_failed.exchange(false, std::memory_order_seq_cst);
+}
+
+void fail_allocations_larger_than(std::size_t bytes) noexcept {
+  g_size_limit.store(bytes, std::memory_order_seq_cst);
 }
 
 }  // namespace branchforge_test

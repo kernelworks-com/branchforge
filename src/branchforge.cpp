@@ -32,6 +32,13 @@ constexpr std::uint64_t kRecurrentModulus = 1'000'000'007ULL;
 constexpr std::uint64_t kPositionMix = 0x517cc1b727220a95ULL;
 constexpr std::uint64_t kWindowMix = 0xd6e8feb86659fd93ULL;
 constexpr std::size_t kMaxWindowTokens = std::size_t{1} << 20U;
+// Element counts up to PTRDIFF_MAX / sizeof(element) are within
+// std::vector::max_size(), so a vector of that many elements can only fail
+// to allocate (std::bad_alloc), never throw std::length_error.
+constexpr std::size_t kMaxRecurrentWidth = static_cast<std::size_t>(
+    std::numeric_limits<std::ptrdiff_t>::max() / sizeof(std::int64_t));
+constexpr std::size_t kMaxAttentionPageTokens = static_cast<std::size_t>(
+    std::numeric_limits<std::ptrdiff_t>::max() / sizeof(TokenId));
 
 std::uint64_t splitmix64(std::uint64_t value) noexcept {
   value += kMixConstant;
@@ -40,8 +47,42 @@ std::uint64_t splitmix64(std::uint64_t value) noexcept {
   return value ^ (value >> 31U);
 }
 
-Error make_error(ErrorCode code, std::string message) {
-  return Error{code, std::move(message)};
+// The calls that return a Result never throw, including when memory runs
+// out. An error whose message cannot be allocated is reported with an empty
+// message rather than not at all.
+Error make_error(ErrorCode code, const char* message) noexcept {
+  Error error{code, {}};
+  try {
+    error.message = message;
+  } catch (...) {
+    // Reported without a message.
+  }
+  return error;
+}
+
+// `prefix` followed by `detail`, as far as it can be allocated.
+Error make_error(ErrorCode code,
+                 const char* prefix,
+                 const char* detail) noexcept {
+  Error error = make_error(code, prefix);
+  try {
+    error.message += detail;
+  } catch (...) {
+    // Reported with the prefix only.
+  }
+  return error;
+}
+
+// A copy of an error returned by an internal step, to be returned by a
+// public call.
+Error copy_error(const Error& error) noexcept {
+  Error copy{error.code, {}};
+  try {
+    copy.message = error.message;
+  } catch (...) {
+    // Reported without a message.
+  }
+  return copy;
 }
 
 }  // namespace
@@ -727,53 +768,37 @@ Snapshot& Snapshot::operator=(Snapshot&& other) noexcept {
 
 namespace {
 
-bool valid_config(const Config& config, std::string* reason) {
+// The reason `config` is invalid, or null if it is valid.
+const char* config_error(const Config& config) noexcept {
   if (config.vocabulary_size == 0) {
-    if (reason != nullptr) {
-      *reason = "vocabulary_size must be greater than zero";
-    }
-    return false;
+    return "vocabulary_size must be greater than zero";
   }
   if (config.recurrent_width == 0) {
-    if (reason != nullptr) {
-      *reason = "recurrent_width must be greater than zero";
-    }
-    return false;
+    return "recurrent_width must be greater than zero";
+  }
+  if (config.recurrent_width > kMaxRecurrentWidth) {
+    return "recurrent_width must be at most PTRDIFF_MAX / 8";
   }
   if (config.adapter_id.empty()) {
-    if (reason != nullptr) {
-      *reason = "adapter_id must not be empty";
-    }
-    return false;
+    return "adapter_id must not be empty";
   }
   if (config.storage_mode != StorageMode::EagerCopy &&
       config.storage_mode != StorageMode::Shared) {
-    if (reason != nullptr) {
-      *reason = "storage_mode must be EagerCopy or Shared";
-    }
-    return false;
+    return "storage_mode must be EagerCopy or Shared";
   }
   if (config.async_worker_threads == 0) {
-    if (reason != nullptr) {
-      *reason = "async_worker_threads must be at least 1";
-    }
-    return false;
+    return "async_worker_threads must be at least 1";
   }
-  if (config.attention_page_tokens == 0 ||
-      config.attention_page_tokens >
-          std::numeric_limits<std::size_t>::max() / sizeof(TokenId)) {
-    if (reason != nullptr) {
-      *reason = "attention_page_tokens must be greater than zero";
-    }
-    return false;
+  if (config.attention_page_tokens == 0) {
+    return "attention_page_tokens must be greater than zero";
+  }
+  if (config.attention_page_tokens > kMaxAttentionPageTokens) {
+    return "attention_page_tokens must be at most PTRDIFF_MAX / 4";
   }
   if (config.window_tokens > kMaxWindowTokens) {
-    if (reason != nullptr) {
-      *reason = "window_tokens must be at most 1048576";
-    }
-    return false;
+    return "window_tokens must be at most 1048576";
   }
-  return true;
+  return nullptr;
 }
 
 std::shared_ptr<detail::TokenPage> allocate_page(RuntimeContext& context) {
@@ -1332,8 +1357,7 @@ Branch& Branch::operator=(Branch&& other) noexcept {
 Runtime::Runtime() : Runtime(Config{}) {}
 
 Runtime::Runtime(Config config) {
-  std::string reason;
-  if (!valid_config(config, &reason)) {
+  if (const char* reason = config_error(config)) {
     throw std::invalid_argument(reason);
   }
   context_ = std::make_shared<RuntimeContext>(std::move(config));
@@ -1359,15 +1383,19 @@ Runtime& Runtime::operator=(Runtime&& other) noexcept {
 }
 
 Result<Runtime> Runtime::create(Config config) {
-  std::string reason;
-  if (!valid_config(config, &reason)) {
-    return make_error(ErrorCode::InvalidArgument, std::move(reason));
+  if (const char* reason = config_error(config)) {
+    return make_error(ErrorCode::InvalidArgument, reason);
   }
   try {
     return Runtime(std::make_shared<RuntimeContext>(std::move(config)));
   } catch (const std::bad_alloc&) {
     return make_error(ErrorCode::ResourceExhausted,
                       "unable to allocate runtime context");
+  } catch (const std::exception& exception) {
+    return make_error(ErrorCode::InternalFailure,
+                      "unable to create runtime: ", exception.what());
+  } catch (...) {
+    return make_error(ErrorCode::InternalFailure, "unable to create runtime");
   }
 }
 
@@ -1395,7 +1423,7 @@ Result<Snapshot> Runtime::root_snapshot() const {
     if (context_->backend) {
       auto backend_state = context_->backend->make_root();
       if (!backend_state) {
-        return backend_state.error();
+        return copy_error(backend_state.error());
       }
       auto state = std::make_shared<Snapshot::State>();
       state->backend = std::move(backend_state).value();
@@ -1409,6 +1437,13 @@ Result<Snapshot> Runtime::root_snapshot() const {
   } catch (const std::bad_alloc&) {
     return make_error(ErrorCode::ResourceExhausted,
                       "unable to allocate root snapshot state");
+  } catch (const std::exception& exception) {
+    return make_error(ErrorCode::InternalFailure,
+                      "unable to create root snapshot state: ",
+                      exception.what());
+  } catch (...) {
+    return make_error(ErrorCode::InternalFailure,
+                      "unable to create root snapshot state");
   }
 }
 
@@ -1464,7 +1499,7 @@ Result<Branch> Runtime::fork(const Snapshot& snapshot,
     if (context_->backend) {
       auto backend_state = context_->backend->fork(*snapshot.state_->backend);
       if (!backend_state) {
-        return backend_state.error();
+        return copy_error(backend_state.error());
       }
       initial_state.position = source.position;
       initial_state.backend = std::move(backend_state).value();
@@ -1486,6 +1521,12 @@ Result<Branch> Runtime::fork(const Snapshot& snapshot,
   } catch (const std::bad_alloc&) {
     return make_error(ErrorCode::ResourceExhausted,
                       "unable to allocate branch state");
+  } catch (const std::exception& exception) {
+    return make_error(ErrorCode::InternalFailure,
+                      "unable to create branch state: ", exception.what());
+  } catch (...) {
+    return make_error(ErrorCode::InternalFailure,
+                      "unable to create branch state");
   }
 
   try {
@@ -1524,6 +1565,10 @@ Result<Branch> Runtime::fork(const Snapshot& snapshot,
   } catch (const std::bad_alloc&) {
     return make_error(ErrorCode::ResourceExhausted,
                       "unable to allocate a branch registry slot");
+  } catch (const std::exception& exception) {
+    return make_error(ErrorCode::InternalFailure,
+                      "unable to reserve a branch registry slot: ",
+                      exception.what());
   }
 
   try {
@@ -1558,8 +1603,8 @@ Result<Branch> Runtime::fork(const Snapshot& snapshot,
 
 namespace {
 
-Error cancelled_error(const std::string& when) {
-  return make_error(ErrorCode::Cancelled, "advance cancelled " + when);
+Error cancelled_error(const char* when) noexcept {
+  return make_error(ErrorCode::Cancelled, "advance cancelled ", when);
 }
 
 }  // namespace
@@ -1782,8 +1827,8 @@ Result<AdvanceResult> detail::OperationRunner::execute(
     return make_error(ErrorCode::ResourceExhausted,
                       "unable to allocate the advanced branch state");
   } catch (const std::exception& exception) {
-    return make_error(ErrorCode::InternalFailure,
-                      std::string("advance failed: ") + exception.what());
+    return make_error(ErrorCode::InternalFailure, "advance failed: ",
+                      exception.what());
   } catch (...) {
     return make_error(ErrorCode::InternalFailure, "advance failed");
   }
@@ -1954,8 +1999,8 @@ Result<SampleResult> detail::OperationRunner::execute_sample(
     return make_error(ErrorCode::ResourceExhausted,
                       "unable to allocate the advanced branch state");
   } catch (const std::exception& exception) {
-    return make_error(ErrorCode::InternalFailure,
-                      std::string("sampling failed: ") + exception.what());
+    return make_error(ErrorCode::InternalFailure, "sampling failed: ",
+                      exception.what());
   } catch (...) {
     return make_error(ErrorCode::InternalFailure, "sampling failed");
   }
@@ -2081,7 +2126,7 @@ Result<AdvanceResult> Runtime::advance(Branch& branch,
                                        std::span<const TokenId> token_ids) const {
   auto begun = detail::OperationRunner::begin(context_, branch, token_ids);
   if (!begun) {
-    return begun.error();
+    return copy_error(begun.error());
   }
   const auto control = std::move(begun).value();
   auto result =
@@ -2095,7 +2140,7 @@ Result<SampleResult> Runtime::sample_and_advance(
     const SamplingConfig& config) const {
   auto begun = detail::OperationRunner::begin_sample(context_, branch, config);
   if (!begun) {
-    return begun.error();
+    return copy_error(begun.error());
   }
   const auto control = std::move(begun).value();
   auto result =
@@ -2128,7 +2173,7 @@ Result<Operation> detail::OperationRunner::submit(
   }
   auto begun = begin(context, branch, operation->tokens);
   if (!begun) {
-    return begun.error();
+    return copy_error(begun.error());
   }
   operation->control = std::move(begun).value();
 
@@ -2287,8 +2332,10 @@ Result<std::optional<Snapshot>> Runtime::discard_or_keep(
     return make_error(ErrorCode::ResourceExhausted,
                       "unable to publish the kept snapshot");
   } catch (const std::exception& exception) {
-    return make_error(ErrorCode::InternalFailure,
-                      std::string("branch finalization failed: ") + exception.what());
+    return make_error(ErrorCode::InternalFailure, "branch finalization failed: ",
+                      exception.what());
+  } catch (...) {
+    return make_error(ErrorCode::InternalFailure, "branch finalization failed");
   }
 }
 
@@ -2303,12 +2350,23 @@ Result<StateView> Runtime::inspect(const Snapshot& snapshot) const {
     return make_error(ErrorCode::WrongRuntime,
                       "snapshot belongs to a different runtime");
   }
-  if (context_->backend) {
-    StateView view = context_->backend->view(*snapshot.state_->backend);
-    view.sampling = snapshot.state_->sampling;
-    return view;
+  try {
+    if (context_->backend) {
+      StateView view = context_->backend->view(*snapshot.state_->backend);
+      view.sampling = snapshot.state_->sampling;
+      return view;
+    }
+    return view_of(*snapshot.state_, context_->config);
+  } catch (const std::bad_alloc&) {
+    return make_error(ErrorCode::ResourceExhausted,
+                      "unable to allocate the state view");
+  } catch (const std::exception& exception) {
+    return make_error(ErrorCode::InternalFailure,
+                      "unable to build the state view: ", exception.what());
+  } catch (...) {
+    return make_error(ErrorCode::InternalFailure,
+                      "unable to build the state view");
   }
-  return view_of(*snapshot.state_, context_->config);
 }
 
 Result<StateView> Runtime::inspect(const Branch& branch) const {
@@ -2341,12 +2399,23 @@ Result<StateView> Runtime::inspect(const Branch& branch) const {
   if (control->status != Branch::Control::Status::Ready) {
     return make_error(ErrorCode::Busy, "branch is not at a readable boundary");
   }
-  if (context_->backend) {
-    StateView view = context_->backend->view(*control->state.backend);
-    view.sampling = control->state.sampling;
-    return view;
+  try {
+    if (context_->backend) {
+      StateView view = context_->backend->view(*control->state.backend);
+      view.sampling = control->state.sampling;
+      return view;
+    }
+    return view_of(control->state, context_->config);
+  } catch (const std::bad_alloc&) {
+    return make_error(ErrorCode::ResourceExhausted,
+                      "unable to allocate the state view");
+  } catch (const std::exception& exception) {
+    return make_error(ErrorCode::InternalFailure,
+                      "unable to build the state view: ", exception.what());
+  } catch (...) {
+    return make_error(ErrorCode::InternalFailure,
+                      "unable to build the state view");
   }
-  return view_of(control->state, context_->config);
 }
 
 MemoryStats Runtime::memory_stats() const {
@@ -2374,9 +2443,8 @@ Result<Runtime> detail::RuntimeFactory::create(
     return make_error(ErrorCode::InvalidArgument,
                       "window_tokens is supported only by the reference model");
   }
-  std::string reason;
-  if (!valid_config(config, &reason)) {
-    return make_error(ErrorCode::InvalidArgument, std::move(reason));
+  if (const char* reason = config_error(config)) {
+    return make_error(ErrorCode::InvalidArgument, reason);
   }
   try {
     return Runtime(
@@ -2384,6 +2452,11 @@ Result<Runtime> detail::RuntimeFactory::create(
   } catch (const std::bad_alloc&) {
     return make_error(ErrorCode::ResourceExhausted,
                       "unable to allocate runtime context");
+  } catch (const std::exception& exception) {
+    return make_error(ErrorCode::InternalFailure,
+                      "unable to create runtime: ", exception.what());
+  } catch (...) {
+    return make_error(ErrorCode::InternalFailure, "unable to create runtime");
   }
 }
 

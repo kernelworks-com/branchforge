@@ -100,6 +100,8 @@ enum class StorageMode { EagerCopy, Shared };
 struct Config {
   // The reference model consumes token IDs in [0, vocabulary_size).
   std::uint32_t vocabulary_size = 32;
+  // Number of 64-bit recurrent values; at least 1 and at most
+  // PTRDIFF_MAX / 8.
   std::size_t recurrent_width = 4;
   std::uint64_t max_position = 1'000'000;
   std::uint64_t model_revision = 1;
@@ -109,7 +111,8 @@ struct Config {
   // should leave this empty; the controls do not change model semantics.
   std::shared_ptr<class TestHooks> test_hooks;
   StorageMode storage_mode = StorageMode::Shared;
-  // Attention history is stored in fixed-size pages of this many tokens.
+  // Attention history is stored in fixed-size pages of this many tokens; at
+  // least 1 and at most PTRDIFF_MAX / 4.
   std::size_t attention_page_tokens = 16;
   // Upper bound on live attention-page, recurrent-buffer and window-buffer
   // bytes; 0 means unlimited. An operation that would exceed it fails with
@@ -429,6 +432,11 @@ class Branch {
   void abandon_noexcept() noexcept;
 };
 
+// Every member function that returns a Result reports failure as an error and
+// does not throw. Allocation failure is reported as ResourceExhausted, and an
+// unexpected exception from the implementation or a model backend as
+// InternalFailure. When even the error message cannot be allocated, the error
+// is returned with an empty message.
 class Runtime {
  public:
   Runtime();
