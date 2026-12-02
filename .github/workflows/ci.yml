@@ -6,8 +6,11 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+# A newer push to a pull request cancels the older run. Every other run gets
+# its own group, so a push to main is never cancelled or replaced by a later
+# one and each commit on main keeps its source delivery.
 concurrency:
-  group: cpu-${{ github.workflow }}-${{ github.ref }}
+  group: cpu-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 jobs:
   test:
@@ -26,7 +29,7 @@ jobs:
           - os: ubuntu-24.04
             compiler: clang++-18
             mode: Debug
-            flags: -Wall -Wextra -Wpedantic -Werror -fsanitize=address,undefined -fno-omit-frame-pointer
+            flags: -Wall -Wextra -Wpedantic -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer
             llama: false
           - os: macos-15
             compiler: clang++
@@ -108,6 +111,8 @@ jobs:
           tar -xzf dist/source.tar.gz -C unpacked
           cd dist
           sha256sum source.tar.gz > SHA256SUMS
+      - name: Reject private and hidden files in the archive
+        run: bash scripts/check_source_archive.sh dist/source.tar.gz source/
       - name: Test extracted source
         run: |
           cmake -S unpacked/source -B package-build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON

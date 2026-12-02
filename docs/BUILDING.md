@@ -3,7 +3,8 @@
 Requires CMake 3.20 or newer and a C++20 compiler. The CPU examples need no GPU,
 model downloads, account, or third-party runtime libraries.
 
-Local checks have passed with Apple Clang 17, GCC 13, and Clang 18.
+For 0.4.x, GCC 13 and Clang 18 are checked in [CI](../.github/CI.md); local
+checks were run with Apple Clang 17.
 
 ## Check your tools
 

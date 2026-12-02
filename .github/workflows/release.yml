@@ -53,7 +53,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-24.04
@@ -63,7 +63,7 @@ jobs:
           - os: ubuntu-24.04
             compiler: clang++-18
             mode: Debug
-            flags: -Wall -Wextra -Wpedantic -Werror -fsanitize=address,undefined -fno-omit-frame-pointer
+            flags: -Wall -Wextra -Wpedantic -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer
           - os: macos-15
             compiler: clang++
             mode: Release
@@ -102,7 +102,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-24.04
@@ -154,15 +154,7 @@ jobs:
           git archive --format=tar --prefix="$NAME/" HEAD | gzip -n > "dist/$NAME.tar.gz"
           tar -xzf "dist/$NAME.tar.gz" -C unpacked
       - name: Reject private and hidden files in the archive
-        run: |
-          tar -tzf "dist/$NAME.tar.gz" > archive-files.txt
-          if grep -Ei '(^|/)(agents\.md|agent\.md|plan\.md)$' archive-files.txt \
-            || grep -E '(^|/)\.[^/]+' archive-files.txt \
-               | grep -Ev '^[^/]+/(\.github/|\.gitignore$|\.gitattributes$)'; then
-            echo "::error::source archive contains private files (listed above)"
-            exit 1
-          fi
-          echo "no private files in $(wc -l < archive-files.txt) archive entries"
+        run: bash scripts/check_source_archive.sh "dist/$NAME.tar.gz" "$NAME/"
       - name: Test extracted source
         run: |
           cmake -S "unpacked/$NAME" -B package-build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
