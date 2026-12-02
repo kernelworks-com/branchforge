@@ -713,6 +713,40 @@ void test_moved_from_runtime() {
           "discard after runtime move-assignment failed");
 }
 
+// The generation-override test hook applies to the next fork that succeeds.
+// A fork that fails on the memory budget leaves it armed; before the fix it
+// was consumed by the failed fork and lost. Shared-mode forks allocate no
+// counted storage, so they cannot fail on the budget; the allocation failure
+// tests cover both modes.
+void test_generation_hook_survives_failed_fork() {
+  if (g_storage_mode != branchforge::StorageMode::EagerCopy) {
+    return;
+  }
+  auto hooks = std::make_shared<TestHooks>();
+  Config config = base_config();
+  config.test_hooks = hooks;
+  // Room for the root's recurrent buffer and one eager copy of it.
+  config.max_live_state_bytes = 2 * config.recurrent_width * 8;
+  Runtime runtime(config);
+  const Snapshot root = runtime.root_snapshot().value();
+  Branch first = runtime.fork(root).value();
+
+  hooks->force_next_branch_generation_for_testing(5000);
+  require_error(runtime.fork(root), ErrorCode::ResourceExhausted,
+                "fork beyond the memory budget");
+  require(runtime.discard_or_keep(first, BranchDecision::Discard),
+          "discard to make room failed");
+  Branch forced = runtime.fork(root).value();
+  require(forced.generation() == 5000,
+          "a failed fork consumed the forced generation (got " +
+              std::to_string(forced.generation()) + ")");
+  require(runtime.discard_or_keep(forced, BranchDecision::Discard),
+          "discard of the forced branch failed");
+  const Branch next = runtime.fork(root).value();
+  require(next.generation() != 5000,
+          "the forced generation was applied twice");
+}
+
 }  // namespace
 
 int main() {
@@ -738,6 +772,7 @@ int main() {
       test_branch_outlives_runtime();
       test_operation_outlives_runtime();
       test_moved_from_runtime();
+      test_generation_hook_survives_failed_fork();
     } catch (const std::exception& exception) {
       std::cerr << "branchforge_tests (" << mode_name
                 << " storage): " << exception.what() << '\n';

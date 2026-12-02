@@ -206,12 +206,16 @@ std::string name_of(const std::string& scenario,
 
 // Sweeps every allocation of the call that `operation` arms, first one at a
 // time, then every allocation from a point on. Returns the number of
-// failure points.
+// failure points. Without `exact_copies`, the operation also makes calls
+// that succeed before the armed one, so a failed attempt adds to the
+// cumulative copy counters and only live figures are compared after a retry.
 std::size_t sweep(const std::string& scenario,
                   const Config& config,
-                  const Operation& operation) {
+                  const Operation& operation,
+                  bool exact_copies = true) {
   std::string oracle_result;
   std::string oracle_state;
+  std::string oracle_live;
   {
     World world(config);
     const auto result = operation(world);
@@ -220,6 +224,7 @@ std::size_t sweep(const std::string& scenario,
                 (result ? std::string() : result.error().message));
     oracle_result = result.value();
     oracle_state = world.observe();
+    oracle_live = world.observe_live();
   }
   std::size_t points = 0;
   for (const bool persistent : {false, true}) {
@@ -266,10 +271,15 @@ std::size_t sweep(const std::string& scenario,
       const auto retry = operation(world);
       require(retry.has_value(), name + ": retry failed");
       require(retry.value() == oracle_result,
-              name + ": retry differs from an uninterrupted run");
-      require(world.observe() == oracle_state,
+              name + ": retry differs from an uninterrupted run\n  " +
+                  retry.value() + "\n  " + oracle_result);
+      const std::string retried =
+          exact_copies ? world.observe() : world.observe_live();
+      const std::string expected =
+          exact_copies ? oracle_state : oracle_live;
+      require(retried == expected,
               name + ": state after retry differs from an uninterrupted run\n  " +
-                  world.observe() + "\n  " + oracle_state);
+                  retried + "\n  " + expected);
     }
   }
   return points;
@@ -371,6 +381,29 @@ void sweep_public_calls(const Config& config) {
                  describe(world.runtime, next);
         });
   }
+  // A fork that needs a new registry slot. The world uses three slots and
+  // has one free; after two more forks the next one appends a slot, and
+  // with the present growth policy (capacity 4, then doubling) it is the
+  // one that grows the registry.
+  points += sweep("fork into a new slot", config,
+                  [](World& world) -> Result<std::string> {
+                    // Clone forks take no split index, so the forks of a
+                    // failed attempt do not change the retry's streams.
+                    const ForkOptions clone{StreamMode::Clone, 0};
+                    const Branch first =
+                        world.runtime.fork(world.kept, clone).value();
+                    const Branch second =
+                        world.runtime.fork(world.kept, clone).value();
+                    auto branch = armed(
+                        [&] { return world.runtime.fork(world.kept, clone); });
+                    if (!branch) {
+                      return branch.error();
+                    }
+                    return std::to_string(branch.value().id()) + "/" +
+                           std::to_string(branch.value().generation()) + " " +
+                           describe(world.runtime, branch.value());
+                  },
+                  false);
   for (const bool shared_branch : {true, false}) {
     points += sweep(
         shared_branch ? "advance b" : "advance a", config,
@@ -548,6 +581,53 @@ void test_wait_copy_failure() {
                                               expected.value().logits),
               "wait after a copy failure differs");
     }
+  }
+}
+
+// The generation-override test hook is consumed only by a fork that
+// succeeds: a fork that fails at any allocation leaves it armed for the next
+// fork. Before the fix the hook was consumed before the branch state and
+// record were allocated.
+void test_generation_hook_survives_failed_fork() {
+  for (const StorageMode mode : {StorageMode::EagerCopy, StorageMode::Shared}) {
+    Config config;
+    config.storage_mode = mode;
+    config.window_tokens = 3;
+    config.attention_page_tokens = 2;
+    auto hooks = std::make_shared<TestHooks>();
+    config.test_hooks = hooks;
+    std::size_t points = 0;
+    for (std::size_t skip = 0;; ++skip) {
+      World world(config);
+      // As in "fork into a new slot": the armed fork also grows the
+      // registry.
+      const ForkOptions clone{StreamMode::Clone, 0};
+      const Branch first = world.runtime.fork(world.kept, clone).value();
+      const Branch second = world.runtime.fork(world.kept, clone).value();
+      hooks->force_next_branch_generation_for_testing(7000);
+      g_injection = Injection{skip, false};
+      g_fired = false;
+      auto branch = armed([&] { return world.runtime.fork(world.kept); });
+      g_injection.reset();
+      if (!branch) {
+        require_error(branch, ErrorCode::ResourceExhausted,
+                      "fork with an injected allocation failure");
+        require(g_fired, "fork failed without an injected failure");
+        branch = world.runtime.fork(world.kept);
+      }
+      require(branch && branch.value().generation() == 7000,
+              "the forced generation was lost by a failed fork (allocation #" +
+                  std::to_string(skip) + ")");
+      // Used up by the successful fork.
+      const Branch next = world.runtime.fork(world.kept).value();
+      require(next.generation() != 7000,
+              "the forced generation was applied twice");
+      if (!g_fired) {
+        break;
+      }
+      ++points;
+    }
+    require(points > 0, "fork made no allocation to fail");
   }
 }
 
@@ -751,6 +831,9 @@ bool run(const std::string& name, const std::function<void()>& check) {
 int main() {
   bool passed = run("oversized configuration", test_oversized_config);
   passed = run("wait copy failure", test_wait_copy_failure) && passed;
+  passed = run("generation hook after a failed fork",
+               test_generation_hook_survives_failed_fork) &&
+           passed;
   for (const StorageMode mode : {StorageMode::EagerCopy, StorageMode::Shared}) {
     for (const std::size_t window : {std::size_t{0}, std::size_t{3}}) {
       Config config;

@@ -1479,23 +1479,26 @@ Result<Branch> Runtime::fork(const Snapshot& snapshot,
                       "snapshot state has no split fork counter");
   }
 
-  std::uint64_t id = 0;
-  std::uint64_t generation = 0;
-  std::optional<std::uint64_t> forced_generation;
-  if (context_->config.test_hooks) {
-    forced_generation =
-        context_->config.test_hooks->consume_generation_override();
-    if (forced_generation && *forced_generation == 0) {
+  // A test hook that forces generation 0 is rejected, and used up, before
+  // any work. Any other forced generation is consumed only by the fork that
+  // takes it, below, once that fork can no longer fail.
+  const std::shared_ptr<TestHooks>& hooks = context_->config.test_hooks;
+  if (hooks) {
+    std::lock_guard lock(hooks->state_->mutex);
+    if (hooks->state_->generation_override == std::uint64_t{0}) {
+      hooks->state_->generation_override.reset();
       return make_error(ErrorCode::InvalidArgument,
                         "branch generation must be greater than zero");
     }
   }
 
-  // Build the branch's initial state before reserving a slot so a failed copy
-  // leaves the registry untouched. Shared mode only copies page references.
-  Snapshot::State initial_state;
+  // Build the branch's initial state and record before reserving a slot, so
+  // that a failed copy or allocation leaves the registry untouched. Shared
+  // mode only copies page references.
+  std::shared_ptr<Branch::Control> control;
   std::uint64_t copied_bytes = 0;
   try {
+    Snapshot::State initial_state;
     if (context_->backend) {
       auto backend_state = context_->backend->fork(*snapshot.state_->backend);
       if (!backend_state) {
@@ -1515,6 +1518,9 @@ Result<Branch> Runtime::fork(const Snapshot& snapshot,
     if (options.stream == StreamMode::Seed) {
       initial_state.sampling = SamplingStream{options.seed, 0, 0};
     }
+    // The slot id and generation are set once the slot is claimed.
+    control = std::make_shared<Branch::Control>(context_, 0, 0,
+                                                std::move(initial_state));
   } catch (const detail::BudgetExhausted&) {
     return make_error(ErrorCode::ResourceExhausted,
                       "memory budget exceeded by eager branch state");
@@ -1529,6 +1535,8 @@ Result<Branch> Runtime::fork(const Snapshot& snapshot,
                       "unable to create branch state");
   }
 
+  std::uint64_t id = 0;
+  std::uint64_t generation = 0;
   try {
     std::lock_guard lock(context_->registry_mutex);
     while (context_->free_branch_head != RuntimeContext::kNoBranchSlot &&
@@ -1536,7 +1544,26 @@ Result<Branch> Runtime::fork(const Snapshot& snapshot,
       context_->free_branch_head =
           context_->branch_slots[context_->free_branch_head].next_free;
     }
-    if (context_->free_branch_head == RuntimeContext::kNoBranchSlot) {
+    const bool new_slot =
+        context_->free_branch_head == RuntimeContext::kNoBranchSlot;
+    if (new_slot &&
+        context_->branch_slots.size() == context_->branch_slots.capacity()) {
+      // Grow now, so that claiming the slot below cannot fail.
+      context_->branch_slots.reserve(
+          std::max<std::size_t>(4, 2 * context_->branch_slots.capacity()));
+    }
+    // Nothing below fails except the defensive check of a malformed forced
+    // generation, so the hook is consumed here.
+    std::optional<std::uint64_t> forced_generation;
+    if (hooks) {
+      forced_generation = hooks->consume_generation_override();
+      if (forced_generation == std::uint64_t{0}) {
+        // Armed again since the check above.
+        return make_error(ErrorCode::InvalidArgument,
+                          "branch generation must be greater than zero");
+      }
+    }
+    if (new_slot) {
       id = context_->branch_slots.size();
       context_->branch_slots.push_back({});
     } else {
@@ -1571,34 +1598,17 @@ Result<Branch> Runtime::fork(const Snapshot& snapshot,
                       exception.what());
   }
 
-  try {
-    auto control = std::make_shared<Branch::Control>(
-        context_, id, generation, std::move(initial_state));
-    // Nothing below can fail, so only successful forks take a split index.
-    // The branch is not visible to any other thread yet.
-    if (options.stream == StreamMode::Split) {
-      const std::uint64_t k =
-          source.split_forks->fetch_add(1, std::memory_order_relaxed);
-      control->state.sampling = detail::split_stream(source.sampling, k);
-    }
-    context_->ledger.record_copy(detail::CopyKind::Fork, copied_bytes);
-    return Branch(std::move(control), id, generation);
-  } catch (const std::bad_alloc&) {
-    std::lock_guard lock(context_->registry_mutex);
-    auto& slot = context_->branch_slots[id];
-    if (slot.active && slot.generation == generation) {
-      slot.active = false;
-      if (slot.generation == std::numeric_limits<std::uint64_t>::max()) {
-        slot.exhausted = true;
-        slot.next_free = RuntimeContext::kNoBranchSlot;
-      } else {
-        slot.next_free = context_->free_branch_head;
-        context_->free_branch_head = id;
-      }
-    }
-    return make_error(ErrorCode::ResourceExhausted,
-                      "unable to allocate eager branch state");
+  // Nothing below can fail, so only successful forks take a split index.
+  // The branch is not visible to any other thread yet.
+  control->id = id;
+  control->generation = generation;
+  if (options.stream == StreamMode::Split) {
+    const std::uint64_t k =
+        source.split_forks->fetch_add(1, std::memory_order_relaxed);
+    control->state.sampling = detail::split_stream(source.sampling, k);
   }
+  context_->ledger.record_copy(detail::CopyKind::Fork, copied_bytes);
+  return Branch(std::move(control), id, generation);
 }
 
 namespace {
