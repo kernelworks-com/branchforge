@@ -23,7 +23,10 @@ and always start as a draft. Nothing is published until a maintainer does it.
    prefix and running the staged `bin/branchforge_demo`, builds and tests the
    `git archive` source tarball `branchforge-X.Y.Z.tar.gz` after checking that it
    holds no local planning or tool files, and creates a draft release with all
-   archives and `SHA256SUMS`.
+   archives and `SHA256SUMS`. A test or bundle job that fails or is cancelled
+   (for example when GitHub reports that no macOS runner was acquired) does
+   not cancel the others; "Re-run failed jobs" repeats only that job and the
+   jobs that depend on it.
 4. **Verify.** Download the draft's files, run `sha256sum -c SHA256SUMS`, list each
    archive with `tar -tzf`, and on at least one platform extract a bundle and run
    its `bin/branchforge_demo`. Point a CMake project at the extracted bundle
