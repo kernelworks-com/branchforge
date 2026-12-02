@@ -653,6 +653,66 @@ void test_operation_outlives_runtime() {
   }
 }
 
+// A moved-from Runtime has no context. config() returns a default Config
+// (it dereferenced a null context before the fix) and every other call
+// reports InvalidHandle.
+void test_moved_from_runtime() {
+  const std::array<TokenId, 1> tokens{1};
+  Config config = base_config();
+  config.vocabulary_size = 8;
+  config.adapter_id = "moved-from runtime test";
+  Runtime source(config);
+  const Snapshot root = source.root_snapshot().value();
+  Branch branch = source.fork(root).value();
+
+  Runtime moved(std::move(source));
+  require(moved.config().vocabulary_size == 8 &&
+              moved.config().adapter_id == config.adapter_id,
+          "move-constructed runtime lost its configuration");
+  const Config defaults;
+  const auto require_default = [&defaults](const Runtime& runtime,
+                                           const std::string& context) {
+    const Config& empty = runtime.config();
+    require(empty.vocabulary_size == defaults.vocabulary_size &&
+                empty.recurrent_width == defaults.recurrent_width &&
+                empty.adapter_id == defaults.adapter_id &&
+                empty.storage_mode == defaults.storage_mode &&
+                empty.window_tokens == defaults.window_tokens &&
+                !empty.test_hooks,
+            context + ": config() is not a default Config");
+    require(&runtime.config() == &empty,
+            context + ": config() reference is not stable");
+  };
+  require_default(source, "move-constructed from");
+
+  require_error(source.root_snapshot(), ErrorCode::InvalidHandle,
+                "root_snapshot on a moved-from runtime");
+  require_error(source.fork(root), ErrorCode::InvalidHandle,
+                "fork on a moved-from runtime");
+  require_error(source.advance(branch, tokens), ErrorCode::InvalidHandle,
+                "advance on a moved-from runtime");
+  require_error(source.inspect(root), ErrorCode::InvalidHandle,
+                "inspect(snapshot) on a moved-from runtime");
+  require_error(source.inspect(branch), ErrorCode::InvalidHandle,
+                "inspect(branch) on a moved-from runtime");
+  require_error(source.discard_or_keep(branch, BranchDecision::Keep),
+                ErrorCode::InvalidHandle,
+                "discard_or_keep on a moved-from runtime");
+  const branchforge::MemoryStats stats = source.memory_stats();
+  require(stats.allocations == 0 && stats.live_recurrent_buffers == 0,
+          "memory_stats on a moved-from runtime is not empty");
+  // The branch still works with the runtime that owns it now.
+  require(moved.advance(branch, tokens), "advance after runtime move failed");
+
+  Runtime assigned(base_config());
+  assigned = std::move(moved);
+  require(assigned.config().vocabulary_size == 8,
+          "move-assigned runtime lost its configuration");
+  require_default(moved, "move-assigned from");
+  require(assigned.discard_or_keep(branch, BranchDecision::Discard),
+          "discard after runtime move-assignment failed");
+}
+
 }  // namespace
 
 int main() {
@@ -677,6 +737,7 @@ int main() {
       test_snapshot_outlives_runtime();
       test_branch_outlives_runtime();
       test_operation_outlives_runtime();
+      test_moved_from_runtime();
     } catch (const std::exception& exception) {
       std::cerr << "branchforge_tests (" << mode_name
                 << " storage): " << exception.what() << '\n';

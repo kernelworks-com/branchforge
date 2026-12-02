@@ -452,6 +452,8 @@ class Runtime {
   Runtime& operator=(const Runtime&) = delete;
   ~Runtime();
 
+  // The runtime's configuration. A moved-from runtime returns a
+  // default-constructed Config.
   [[nodiscard]] const Config& config() const noexcept;
 
   // A root snapshot starts at position zero with empty attention and recurrent

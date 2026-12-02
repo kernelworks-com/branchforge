@@ -1371,7 +1371,16 @@ Result<Runtime> Runtime::create(Config config) {
   }
 }
 
-const Config& Runtime::config() const noexcept { return context_->config; }
+const Config& Runtime::config() const noexcept {
+  if (!context_) {
+    // A moved-from runtime has no context. The default Config allocates
+    // nothing (its adapter_id fits in the string's inline buffer), so this
+    // initialization cannot throw.
+    static const Config empty;
+    return empty;
+  }
+  return context_->config;
+}
 
 Result<Snapshot> Runtime::root_snapshot() const {
   if (!context_) {
