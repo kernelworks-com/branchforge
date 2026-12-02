@@ -7,6 +7,56 @@ package accepts only requests for the same major and minor version.
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-02
+
+Bug fixes. No new public names and no struct layout change, so code built
+against 0.4.0 needs only a rebuild, and `find_package(branchforge 0.4)` keeps
+matching.
+
+### Fixed
+
+- A `Snapshot` that outlived its `Runtime` used freed memory when it was
+  reset or assigned over, also through `Result` or `std::optional`, and could
+  terminate the process. The handle now always releases its state before its
+  runtime context.
+- `Runtime::config()` on a moved-from runtime dereferenced a null pointer; it
+  now returns a default-constructed `Config`.
+- Calls that return a `Result` no longer throw. `Runtime::create` accepted
+  `recurrent_width` and `attention_page_tokens` values that made
+  `root_snapshot()` throw `std::length_error`; values above
+  `PTRDIFF_MAX / 8` and `PTRDIFF_MAX / 4` are now rejected with
+  `InvalidArgument`. `inspect()` could throw `std::bad_alloc`, and under
+  memory exhaustion a call could throw while building its error. Allocation
+  failure is reported as `ResourceExhausted` and any other exception as
+  `InternalFailure`, with an empty message if even that cannot be allocated.
+- A data race, by the C++ memory model, between a thread that read a
+  snapshot and dropped it and an advance on another thread that then wrote
+  the shared recurrent buffer or window ring in place.
+- llama.cpp backend: `create_llama_cpp_runtime` aborted the process when
+  `max_states` was not less than `context_tokens`; it now returns
+  `InvalidArgument`. It also rejects `threads` above 512, which could abort
+  the process at the first advance.
+- A failed `fork` consumed the
+  `TestHooks::force_next_branch_generation_for_testing` override, and a fork
+  that failed after claiming a registry slot advanced that slot's
+  generation.
+
+### Changed
+
+- CI: the sanitizer job now fails on undefined behaviour
+  (`-fno-sanitize-recover=undefined`); a new ThreadSanitizer job (Ubuntu
+  24.04, Clang 18) runs the reference-model tests up to three times each and
+  is not yet a required check; pushes to `main` are no longer cancelled by
+  later pushes; the release workflow's test and bundle jobs no longer cancel
+  each other; the private-file check of source archives is shared by both
+  workflows in `scripts/check_source_archive.sh`.
+- Tests: `branchforge_allocation_failure_tests` fails every allocation
+  inside each public call in turn; new tests cover handles that outlive
+  their runtime and the llama.cpp configuration limits. Under
+  ThreadSanitizer the allocation checks are skipped with a message.
+- `docs/LLAMA_CPP.md` documents the state and thread limits and that every
+  advance and generation copies the branch's token history.
+
 ## [0.4.0] - 2026-12-01
 
 ### Added
@@ -157,7 +207,8 @@ cancellation.
   runs it with `--quick` as a smoke test. Method, one recorded run and its
   limits are in `docs/BENCHMARKS.md`.
 
-[Unreleased]: https://github.com/kernelworks-com/branchforge/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/kernelworks-com/branchforge/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/kernelworks-com/branchforge/releases/tag/v0.4.1
 [0.4.0]: https://github.com/kernelworks-com/branchforge/releases/tag/v0.4.0
 [0.3.0]: https://github.com/kernelworks-com/branchforge/releases/tag/v0.3.0
 [0.2.0]: https://github.com/kernelworks-com/branchforge/releases/tag/v0.2.0
