@@ -1935,6 +1935,73 @@ void test_window_concurrent_siblings() {
   }
 }
 
+// One thread reads a snapshot with inspect(snapshot) and drops it; another
+// then advances the last branch that shared the snapshot's recurrent buffer
+// and window ring, finds both exclusive, and writes them in place at its
+// commit. The threads share no mutex, and the second learns that the first
+// is done only through a relaxed flag, which orders nothing: only the
+// runtime's exclusivity check can order the reads before the writes. Before
+// the fix that check was a bare use_count() == 1, and the reads and writes
+// were a data race.
+//
+// What this can show: ThreadSanitizer sees the window ring's element-wise
+// reads (view_of) and writes (publish_window), so it can report the race
+// on the window. The recurrent buffer is read and written with memmove,
+// which ThreadSanitizer does not see on every platform. Without
+// ThreadSanitizer the test only checks the results, which were right before
+// the fix as well.
+void test_exclusive_write_after_concurrent_release() {
+  constexpr std::size_t kWindow = 16;
+  const Config config = make_config(StorageMode::Shared, 4, kWindow);
+  std::size_t in_place = 0;
+  for (std::uint32_t round = 0; round < 16; ++round) {
+    Runtime runtime(config);
+    const Tokens prefix = pattern(37, round);
+    Snapshot snapshot = snapshot_at(runtime, prefix);
+    Branch branch = take(runtime.fork(snapshot), "fork");
+    ModelOracle model(config);
+    model.advance(prefix);
+    const StateView expected = model.view();
+
+    // Read before the reader starts: with a memory_stats() call between the
+    // release and the advance, ThreadSanitizer found an ordering between the
+    // two threads and no longer reported the race on the unfixed runtime.
+    const MemoryStats before = runtime.memory_stats();
+    std::atomic<bool> released{false};
+    std::optional<StateView> seen;
+    std::string reader_error;
+    std::thread reader([&] {
+      try {
+        seen = view(runtime, snapshot);
+      } catch (const std::exception& exception) {
+        reader_error = exception.what();
+      }
+      snapshot.reset();
+      released.store(true, std::memory_order_relaxed);
+    });
+    while (!released.load(std::memory_order_relaxed)) {
+      std::this_thread::yield();
+    }
+    const Tokens tokens = pattern(3, round + 1);
+    take(runtime.advance(branch, tokens), "advance after release");
+    reader.join();
+    const MemoryStats after = runtime.memory_stats();
+
+    require(reader_error.empty(), "reader failed: " + reader_error);
+    require(seen && same_model_view(*seen, expected),
+            "the snapshot read differs from the model");
+    model.advance(tokens);
+    require(same_model_view(view(runtime, branch), model.view()),
+            "the branch advanced in place differs from the model");
+    // The release is normally visible by the time the flag is; if it was
+    // not, the advance copied and this round shows nothing.
+    if (after.mutation_copied_bytes == before.mutation_copied_bytes) {
+      ++in_place;
+    }
+  }
+  require(in_place > 0, "no round took the in-place path");
+}
+
 }  // namespace
 
 int main() {
@@ -1962,6 +2029,7 @@ int main() {
     test_window_budget_exhaustion();
     test_window_failure_injection_and_cancel();
     test_window_concurrent_siblings();
+    test_exclusive_write_after_concurrent_release();
     test_randomized_lifecycle_matches_eager_baseline();
   } catch (const std::exception& exception) {
     std::cerr << "branchforge_storage_tests: " << exception.what() << '\n';

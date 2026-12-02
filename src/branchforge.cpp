@@ -1134,8 +1134,47 @@ class ReferenceStage {
     attention_.new_pages.push_back(std::move(page));
   }
 
+  // Whether the published `block` is referenced only by this branch, so that
+  // this advance may write it in place at its commit.
+  //
+  // use_count() == 1 alone is not enough. It is a relaxed load: it shows
+  // that every other owner has released its reference, but it orders
+  // nothing. Another thread may have read the block through a snapshot (for
+  // example inspect(snapshot)) and then dropped that snapshot, with no mutex
+  // in common with this advance, and without an ordering those reads and the
+  // in-place writes below would be a data race.
+  //
+  // Taking a second reference and dropping it again provides the ordering.
+  // In the standard libraries the reference count is changed only by
+  // read-modify-write operations: relaxed increments, and acquire-release
+  // decrements (the decrement must order every owner's use before the
+  // deleter). An earlier owner's releasing decrement therefore heads a
+  // release sequence that contains every later change of the count,
+  // including the increment of the copy below; the copy's decrement is an
+  // acquire that reads that increment, so it synchronizes with the earlier
+  // owner's release. Everything the earlier owner did before releasing its
+  // reference then happens before everything this advance does afterwards.
+  // No other reference can appear meanwhile: while the branch is Advancing
+  // only it can copy the reference, so the count can only fall. A bare
+  // acquire fence after use_count() would rely on use_count() being an
+  // atomic load, which the standard does not specify, and ThreadSanitizer
+  // does not model fences, so it would still report the race.
+  //
+  // Attention pages need no such step: an exclusive tail page is written
+  // only at slots at or beyond the published position, which no other state
+  // has read (see TokenPage).
+  template <typename Block>
+  [[nodiscard]] static bool exclusively_owned(
+      const std::shared_ptr<Block>& block) noexcept {
+    if (block.use_count() != 1) {
+      return false;
+    }
+    const std::shared_ptr<Block> acquire = block;
+    return true;
+  }
+
   void begin_recurrent() noexcept {
-    recurrent_.exclusive = published_.recurrent.use_count() == 1;
+    recurrent_.exclusive = exclusively_owned(published_.recurrent);
   }
 
   void begin_window() noexcept {
@@ -1146,7 +1185,7 @@ class ReferenceStage {
     window_.start = position_;
     // As for the other components, owner counts can only fall while this
     // branch is Advancing.
-    window_.exclusive = published_.window.use_count() == 1;
+    window_.exclusive = exclusively_owned(published_.window);
   }
 
   // Called before the first token is applied.
