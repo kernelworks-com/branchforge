@@ -64,8 +64,8 @@ vocabulary and `max_position` is `context_tokens`.
 |---|---|
 | `model_path` | GGUF model file. The model runs on the CPU. |
 | `context_tokens` (4096) | Token positions per snapshot or branch. |
-| `max_states` (8) | Live snapshot states plus live branches, 1 to 255. Copies of one `Snapshot` handle count once. |
-| `threads` (1) | Engine threads for every call. |
+| `max_states` (8) | Live snapshot states plus live branches, 1 to 255 and less than `context_tokens`. Copies of one `Snapshot` handle count once. |
+| `threads` (1) | Engine threads for every call, 1 to 512. |
 | `unified_cache` (false) | llama.cpp's `kv_unified` setting. Leave it off unless you have read the numerical contract below. |
 
 Differences from the reference model:
@@ -186,6 +186,23 @@ than `max_states` distinct sequences, so one is always free for an advance.
   live states is limited, and an advance fails with `ResourceExhausted` when
   the cache is full. This mode is not reliable; see the numerical contract.
 
+`create_llama_cpp_runtime` checks the configuration before it loads the model
+and returns `InvalidArgument` instead of letting llama.cpp abort the process:
+
+- `max_states` must be less than `context_tokens`. llama.cpp reserves one
+  output row per engine sequence and stops the process with an assertion when
+  there are more sequences than its batch size, which here is
+  `min(context_tokens, 512)`. Since there are at most 256 sequences, the 512
+  never applies. `context_tokens` 1 is therefore never accepted.
+- `threads` must be between 1 and 512 (ggml's `GGML_MAX_N_THREADS`). ggml
+  starts that many threads for every engine call and stops the process when
+  one cannot be started; within the limit, that can still happen if the
+  system has no threads left.
+
+`context_tokens` larger than the model's training context is accepted;
+llama.cpp only logs a warning (the test model is trained for 256 positions
+and the tests use up to 1024).
+
 | Condition | Error |
 |---|---|
 | token ID `>=` vocabulary | `InvalidToken` |
@@ -193,7 +210,7 @@ than `max_states` distinct sequences, so one is always free for an advance.
 | `fork` or `root_snapshot` with `max_states` states live | `ResourceExhausted`, nothing changes |
 | unified cache full during `advance` or `sample_and_advance` | `ResourceExhausted`, branch unchanged |
 | `sample_and_advance` with `max_tokens >= 1` at position 0 | `InvalidArgument`, branch unchanged |
-| model cannot be loaded, or invalid configuration | `InvalidArgument` from `create_llama_cpp_runtime` |
+| model cannot be loaded, or invalid configuration (including `max_states >= context_tokens`) | `InvalidArgument` from `create_llama_cpp_runtime` |
 | engine context cannot be created | `ResourceExhausted` from `create_llama_cpp_runtime` |
 | snapshot or branch from another runtime | `WrongRuntime` |
 
@@ -373,12 +390,18 @@ claimed.
   `llama_memory_seq_cp` and `llama_memory_seq_rm` and accounts for states.
 - `engine_state_bytes` is engine-reported and counts shared cells once per
   sequence.
-- At most `max_states` live states, and at most 255 (llama.cpp's sequence
-  limit minus the scratch sequence).
+- At most `max_states` live states, at most 255 (llama.cpp's sequence
+  limit minus the scratch sequence), and fewer than `context_tokens`.
 - CPU only. No GPU build is supported or tested.
 - Build tree only: no install, export or package configuration yet.
 - Generation is synchronous only and holds the engine lock for the whole
   call. Every call copies the branch's sequence once.
+- Every `advance` with at least one token, and every generation with
+  `max_tokens >= 1`, also copies the branch's whole token history on the
+  host to build the new state's history, so its cost grows with the branch's
+  position (at most `context_tokens` tokens of 4 bytes). With per-sequence
+  caches it is small next to the engine's sequence copy, which covers
+  `context_tokens` cells per layer.
 - No sliding-window component.
 - No real-model run with sampling: generation is tested only on the
   generated model.

@@ -36,6 +36,7 @@
 #include <exception>
 #include <future>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -726,10 +727,70 @@ void test_configuration_errors() {
                 ErrorCode::InvalidArgument, "max_states above the engine limit");
   require_error(branchforge::create_llama_cpp_runtime(config(2, 0)),
                 ErrorCode::InvalidArgument, "context_tokens 0");
-  LlamaCppConfig threads = config(2);
-  threads.threads = 0;
-  require_error(branchforge::create_llama_cpp_runtime(threads),
-                ErrorCode::InvalidArgument, "threads 0");
+  for (const int count : {0, -1, GGML_MAX_N_THREADS + 1,
+                          std::numeric_limits<int>::max()}) {
+    LlamaCppConfig threads = config(2);
+    threads.threads = count;
+    require_error(branchforge::create_llama_cpp_runtime(threads),
+                  ErrorCode::InvalidArgument,
+                  "threads " + std::to_string(count));
+  }
+  // The largest thread count is accepted; it is not run, since starting that
+  // many threads for each call is slow and depends on the system's limits.
+  LlamaCppConfig most_threads = config(2);
+  most_threads.threads = GGML_MAX_N_THREADS;
+  take(branchforge::create_llama_cpp_runtime(most_threads),
+       "threads at ggml's maximum");
+}
+
+// llama.cpp reserves one output row per engine sequence (max_states + 1) and
+// aborts the process when that exceeds its batch size, which is
+// min(context_tokens, 512). Such a configuration must be rejected instead:
+// max_states must be less than context_tokens. Before that check, these
+// configurations ended the test program with llama.cpp's GGML_ASSERT.
+void test_state_limit_boundary() {
+  std::size_t created = 0;
+  std::size_t rejected = 0;
+  for (const std::uint32_t context :
+       {1U, 2U, 3U, 7U, 8U, 15U, 16U, 17U, 200U, 255U, 256U, 257U, 511U, 512U,
+        513U, 600U}) {
+    std::vector<std::uint32_t> candidates{context - 2, context - 1, context,
+                                          context + 1, 1U, 254U, 255U};
+    std::sort(candidates.begin(), candidates.end());
+    candidates.erase(std::unique(candidates.begin(), candidates.end()),
+                     candidates.end());
+    for (const std::uint32_t states : candidates) {
+      if (states < 1 || states > 255) {
+        continue;  // outside 1..255: covered by test_configuration_errors
+      }
+      const std::string where = "context_tokens " + std::to_string(context) +
+                                ", max_states " + std::to_string(states);
+      auto result =
+          branchforge::create_llama_cpp_runtime(config(states, context));
+      if (states < context) {
+        Runtime runtime = take(std::move(result), where);
+        require(runtime.config().max_position == context,
+                where + ": max_position must be context_tokens");
+        take(runtime.root_snapshot(), where + ": root");
+        ++created;
+      } else {
+        require_error(result, ErrorCode::InvalidArgument, where);
+        require(result.error().message.find("max_states") != std::string::npos,
+                where + ": the error must name max_states");
+        ++rejected;
+      }
+    }
+  }
+  require(created > 0 && rejected > 0, "boundary table is not exercised");
+
+  // The check runs before the model is loaded: a bad pair with a missing
+  // model file reports the pair, not the file.
+  LlamaCppConfig no_model = config(16, 16);
+  no_model.model_path = g_model_path + ".missing";
+  const auto early = branchforge::create_llama_cpp_runtime(no_model);
+  require_error(early, ErrorCode::InvalidArgument, "bad pair, missing model");
+  require(early.error().message.find("max_states") != std::string::npos,
+          "bad pair, missing model: rejected before loading");
 }
 
 // --- Asynchronous advances. -----------------------------------------------
@@ -1795,6 +1856,69 @@ void test_concurrent_advances_with_all_slots_in_use() {
   }
 }
 
+// The largest accepted max_states for `context` (context - 1) works: every
+// slot can be filled, every branch advances and generates, and KEEP and
+// DISCARD recycle slots, with logits equal to a straight-line replay.
+void test_largest_accepted_configuration(std::uint32_t context) {
+  const std::uint32_t states = context - 1;
+  const std::string where = "largest configuration (context_tokens " +
+                            std::to_string(context) + ", max_states " +
+                            std::to_string(states) + ")";
+  Runtime runtime = make_runtime(states, context);
+  const auto baseline = runtime.memory_stats().engine_state_bytes;
+  {
+    Snapshot root = take(runtime.root_snapshot(), where + ": root");
+    std::vector<Branch> branches;
+    for (std::uint32_t index = 1; index < states; ++index) {
+      branches.push_back(take(runtime.fork(root), where + ": fork"));
+    }
+    require_error(runtime.fork(root), ErrorCode::ResourceExhausted,
+                  where + ": every slot must be in use");
+
+    // One token per branch, so even the unified cache (context_tokens cells
+    // rounded up to 256) holds them all.
+    const auto token_of = [](std::size_t index) {
+      return static_cast<TokenId>(4 + index % 8);
+    };
+    for (std::size_t index = 0; index < branches.size(); ++index) {
+      const Tokens tokens{token_of(index)};
+      require_same(advance(runtime, branches[index], tokens, where + ": advance"),
+                   replay({tokens}, context)[0], where + ": advance");
+    }
+
+    const SampleResult generated =
+        take(runtime.sample_and_advance(branches[0], sampling(0.0, 0, 1.0, 1)),
+             where + ": generation");
+    require(generated.tokens.size() == 1 && generated.position == 2,
+            where + ": generation must feed one token");
+    const Schedule generated_schedule{Tokens{token_of(0)}, generated.tokens};
+    require_same(generated.logits, replay(generated_schedule, context)[1],
+                 where + ": generation");
+    require_history(runtime, branches[0], concat(generated_schedule),
+                    where + ": after generation");
+
+    Snapshot kept = keep(runtime, branches[0]);
+    require_error(runtime.fork(kept), ErrorCode::ResourceExhausted,
+                  where + ": KEEP takes no new slot");
+    take(runtime.discard_or_keep(branches[1], BranchDecision::Discard),
+         where + ": discard");
+    Branch reused = take(runtime.fork(kept), where + ": fork after discard");
+    Schedule reused_schedule = generated_schedule;
+    reused_schedule.push_back(Tokens{9});
+    const Logits logits = advance(runtime, reused, Tokens{9}, where + ": reused");
+    require_history(runtime, reused, concat(reused_schedule), where + ": reused");
+    if (!g_unified) {
+      // In the unified cache the new token can land in the cell the
+      // discarded branch freed, out of position order; see the file comment.
+      require_same(logits, replay(reused_schedule, context)[2],
+                   where + ": reused slot");
+    }
+    root.reset();
+  }
+  require(runtime.memory_stats().engine_state_bytes == baseline,
+          where + ": engine state must return to its baseline");
+}
+
 int main(int argc, char** argv) {
   if (argc != 2) {
     std::cerr << "usage: branchforge_llama_cpp_tests <model.gguf>\n";
@@ -1835,6 +1959,7 @@ int main(int argc, char** argv) {
       test_busy();
       test_concurrent_advances_with_all_slots_in_use();
       test_configuration_errors();
+      test_state_limit_boundary();
       test_async_matches_sync();
       test_async_cancel_and_retry();
       test_async_failure_releases_everything();
@@ -1849,6 +1974,8 @@ int main(int argc, char** argv) {
       test_generation_of_zero_tokens_skips_the_engine();
       test_generation_siblings_and_decisions();
       test_concurrent_generations();
+      test_largest_accepted_configuration(16);
+      test_largest_accepted_configuration(256);
     } catch (const std::exception& exception) {
       std::cerr << "branchforge_llama_cpp_tests (" << mode
                 << "): " << exception.what() << '\n';

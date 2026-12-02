@@ -521,10 +521,28 @@ Result<Runtime> create_runtime(
                       "max_states must be between 1 and " +
                           std::to_string(sequence_limit - 1));
   }
-  if (config.threads < 1) {
-    return make_error(ErrorCode::InvalidArgument, "threads must be at least 1");
+  // Every llama_process call starts this many threads, and ggml aborts the
+  // process when one cannot be started. Counts above ggml's own maximum
+  // (GGML_MAX_N_THREADS) are rejected rather than left to the system limit.
+  if (config.threads < 1 || config.threads > GGML_MAX_N_THREADS) {
+    return make_error(ErrorCode::InvalidArgument,
+                      "threads must be between 1 and " +
+                          std::to_string(GGML_MAX_N_THREADS));
   }
   const std::uint32_t sequences = config.max_states + 1;
+  // llama.cpp reserves one logits row per engine sequence and asserts, which
+  // aborts the process, unless n_seq_max <= n_outputs_max. With n_outputs_max
+  // left at 0 that is n_batch, which llama.cpp clamps to n_ctx and which is
+  // batch_tokens here. Since sequences is at most 256, this means
+  // max_states < context_tokens.
+  const std::uint32_t batch_tokens =
+      std::min(config.context_tokens, kMaxBatchTokens);
+  if (sequences > batch_tokens) {
+    return make_error(ErrorCode::InvalidArgument,
+                      "max_states must be less than context_tokens (" +
+                          std::to_string(config.max_states) + " >= " +
+                          std::to_string(config.context_tokens) + ")");
+  }
   // Without a unified cache llama.cpp gives each sequence n_ctx / n_seq_max
   // cells, so the context is sized for context_tokens per sequence.
   const std::uint64_t context_cells =
@@ -556,7 +574,7 @@ Result<Runtime> create_runtime(
       return make_error(ErrorCode::InvalidArgument, "model has no vocabulary");
     }
     engine->vocabulary_size = static_cast<std::uint32_t>(vocabulary);
-    engine->batch_tokens = std::min(config.context_tokens, kMaxBatchTokens);
+    engine->batch_tokens = batch_tokens;
     engine->max_states = config.max_states;
 
     llama_context_params context_params = llama_context_default_params();
