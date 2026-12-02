@@ -12,6 +12,7 @@ other jobs.
 | Ubuntu 24.04 | Clang 18 | Debug, address and undefined-behavior sanitizers; any report fails the test |
 | macOS 15 | Apple Clang | Release, warnings as errors |
 | Ubuntu 24.04 arm64 | GCC 13 | Release, warnings as errors |
+| Ubuntu 24.04 | Clang 18 | RelWithDebInfo, ThreadSanitizer, warnings as errors; any report fails the test; not yet a required check |
 
 All jobs build the portable CPU implementation and run CTest. The three Release
 jobs also run `scripts/check_install.py`: it installs into a temporary prefix,
@@ -22,10 +23,44 @@ installed demo. The three
 Release jobs then build a second tree with `BRANCHFORGE_BACKEND_LLAMA_CPP=ON`
 and run CTest there, including `branchforge_llama_cpp_tests`; llama.cpp is
 fetched shallowly at the commit pinned in `cmake/BranchforgeLlamaCpp.cmake`.
-The sanitizer job does not build the llama.cpp backend. There is no
-ThreadSanitizer job; it has been run only locally, on one Apple M2 Pro: on
-the reference-model tests and a few times on the llama.cpp tests, with no
-reports. No GPU or serving
+Neither sanitizer job builds the llama.cpp backend.
+
+The ThreadSanitizer job is separate from the test matrix. It lowers the
+runner's mmap randomization to 28 bits (`sudo sysctl -w vm.mmap_rnd_bits=28`)
+because the ThreadSanitizer runtime aborts with "unexpected memory mapping"
+under the higher setting of recent Ubuntu kernels. It builds the library and
+the reference-model tests (not the benchmark, which is single-threaded) and
+runs CTest with `TSAN_OPTIONS="halt_on_error=1 second_deadlock_stack=1"`, so
+the first report ends the test with a failure. Races depend on timing, so
+each test runs up to three times (`--repeat until-fail:3`), and a hung test
+is stopped after 300 seconds (`--timeout 300`). CTest runs with `--verbose`
+so that every test's own output is in the log.
+
+The test allocation tracker (`tests/allocation_tracker.cpp`) replaces the
+global allocation functions, which the ThreadSanitizer runtime defines
+itself; in a ThreadSanitizer build it replaces nothing and can neither
+observe nor fail allocations. Under ThreadSanitizer the allocation-failure
+sweeps, the other injected-failure checks, the oversized configurations at
+the size bound, and the largest-allocation check of the large `max_tokens`
+generations are therefore skipped. Each affected test prints a line
+"allocation tracking is not available in this build; skipped N checks" and
+still runs its other checks. Those checks run in the four other jobs, where
+the tests fail if the tracker does not work. The job finds only races that
+these test runs happen to exercise; a clean run is not a proof that there are
+none. The llama.cpp backend has had ThreadSanitizer only locally, a few times,
+on one Apple M2 Pro, with no reports.
+
+Local runs on macOS cover less than the Linux job. Apple's ThreadSanitizer
+does not report a race whose accesses are made inside `memmove` or `memcpy`,
+and the reference model's page and recurrent-state copies are such bulk
+copies. A race that only the Linux
+job can see is therefore possible, and a clean local run does not predict a
+clean Linux run.
+
+The job is not marked `continue-on-error`: a report or a failed step shows it
+red. It is kept out of the required checks until it has passed three times;
+until then a failure does not block a merge, but it should be read before
+merging. Source delivery depends only on the four test jobs. No GPU or serving
 engine is tested. Actions are pinned to immutable revisions; repository access is
 read-only and checkout credentials are not persisted. Tests must exist to pass.
 CTest includes `branchforge_benchmark --quick` only as a smoke test of the
@@ -52,7 +87,9 @@ final job has write access. See [releasing](../docs/RELEASING.md).
 
 The workflow becomes active when pushed to a GitHub repository with Actions
 enabled. Configure branch protection to require the four test jobs before
-merging. That repository setting is separate from this workflow file.
+merging. Add the ThreadSanitizer job (`ubuntu-24.04 / clang++-18 /
+ThreadSanitizer`) to the required checks once it has been green three times.
+That repository setting is separate from this workflow file.
 
 To reproduce a job locally with the appropriate compiler installed:
 
@@ -67,6 +104,25 @@ For the sanitizer job, use `clang++-18`, `Debug`, and append
 `-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer`
 to the compiler flags. Without `-fno-sanitize-recover=undefined`, an
 undefined-behavior report is printed but the test still passes.
+
+For the ThreadSanitizer job on Linux (with `clang++-18` installed):
+
+```sh
+sudo sysctl -w vm.mmap_rnd_bits=28
+cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DCMAKE_CXX_COMPILER=clang++-18 \
+  -DCMAKE_CXX_FLAGS="-Wall -Wextra -Wpedantic -Werror -fsanitize=thread -fno-omit-frame-pointer" \
+  -DBUILD_TESTING=ON -DBRANCHFORGE_BUILD_BENCHMARKS=OFF
+cmake --build build-tsan --parallel 2
+TSAN_OPTIONS="halt_on_error=1 second_deadlock_stack=1" \
+  ctest --test-dir build-tsan --output-on-failure --no-tests=error \
+  --repeat until-fail:3 --timeout 300 --verbose
+```
+
+The `sysctl` setting lasts until the next reboot. On macOS, drop the `sysctl`
+line and the compiler option, and add the `-isystem` flag from
+[build help](../docs/BUILDING.md) if the standard headers are not found;
+such a run misses races inside `memmove` and `memcpy`, as described above.
 
 To check a source archive the way source delivery does:
 

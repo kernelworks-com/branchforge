@@ -52,7 +52,8 @@ if(BUILD_TESTING)
   add_test(NAME branchforge_sampler_kernel_tests COMMAND branchforge_sampler_kernel_tests)
 
   # allocation_tracker.cpp replaces the global allocation functions for this
-  # executable only.
+  # executable only, except in a ThreadSanitizer build, where it replaces
+  # nothing and the tracking checks are skipped.
   add_executable(branchforge_sampler_tests tests/sampler_tests.cpp
     tests/allocation_tracker.cpp)
   target_link_libraries(branchforge_sampler_tests PRIVATE branchforge Threads::Threads)

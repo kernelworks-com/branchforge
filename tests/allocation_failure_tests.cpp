@@ -7,6 +7,10 @@
 // call must return an error or a correct result, leave every branch and
 // snapshot and the live memory figures as they were, and a retry without
 // injection must equal an uninterrupted run.
+//
+// In a ThreadSanitizer build the tracker cannot inject failures (see
+// allocation_tracker.hpp): only the checks that need no injection run, and
+// the program says on stdout how many it skipped.
 
 #include "branchforge/branchforge.hpp"
 #include "allocation_tracker.hpp"
@@ -709,6 +713,11 @@ void sweep_rejections(const Config& config) {
 // ---------------------------------------------------------------------------
 // Oversized configurations.
 
+// Whether allocation_tracker.cpp can observe and fail allocations (set in
+// main), and how many checks were skipped because it cannot.
+bool g_tracking_available = true;
+std::size_t g_tracking_skipped = 0;
+
 constexpr std::size_t kMaxRecurrentWidth = static_cast<std::size_t>(
     std::numeric_limits<std::ptrdiff_t>::max() / sizeof(std::int64_t));
 constexpr std::size_t kMaxPageTokens = static_cast<std::size_t>(
@@ -776,7 +785,13 @@ void test_oversized_config() {
     }
 
     // At the bounds. The tracker refuses the huge requests itself, so that
-    // a sanitizer's allocator does not abort on them.
+    // a sanitizer's allocator does not abort on them. Without the tracker
+    // these calls would ask the allocator for about 2^63 bytes, which the
+    // ThreadSanitizer allocator answers by aborting the process.
+    if (!g_tracking_available) {
+      ++g_tracking_skipped;
+      continue;
+    }
     branchforge_test::fail_allocations_larger_than(std::size_t{1} << 40U);
     try {
       Config config = base;
@@ -829,7 +844,30 @@ bool run(const std::string& name, const std::function<void()>& check) {
 }
 
 int main() {
+  g_tracking_available = branchforge_test::allocation_tracking_available();
+  if (!g_tracking_available && !branchforge_test::kThreadSanitizerBuild) {
+    std::cerr << "branchforge_allocation_failure_tests: allocation tracking "
+                 "does not work in a build without ThreadSanitizer\n";
+    return 1;
+  }
   bool passed = run("oversized configuration", test_oversized_config);
+  // Everything below injects allocation failures: two single checks and three
+  // sweeps for each of four configurations.
+  if (!g_tracking_available) {
+    g_tracking_skipped += 2 + 3 * 4;
+    if (!passed) {
+      return 1;
+    }
+    std::cout << "branchforge_allocation_failure_tests: allocation tracking "
+                 "is not available in this build; skipped "
+              << g_tracking_skipped
+              << " checks (oversized configurations at the bound, wait copy "
+                 "failure, generation hook after a failed fork, and every "
+                 "allocation-failure sweep)\n"
+              << "branchforge_allocation_failure_tests: all other checks "
+                 "passed\n";
+    return 0;
+  }
   passed = run("wait copy failure", test_wait_copy_failure) && passed;
   passed = run("generation hook after a failed fork",
                test_generation_hook_survives_failed_fork) &&
