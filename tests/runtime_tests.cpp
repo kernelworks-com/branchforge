@@ -199,6 +199,55 @@ void test_checked_contexts_and_handles() {
                 "invalid runtime configuration");
 }
 
+// KEEP, DISCARD and inspect reject an empty branch handle and handles of
+// another runtime without touching either runtime's branches or snapshots.
+void test_finalize_and_inspect_handle_checks() {
+  const std::array<TokenId, 3> tokens{4, 1, 5};
+  Runtime first(base_config());
+  Runtime second(base_config());
+  const Snapshot first_root = first.root_snapshot().value();
+  const Snapshot second_root = second.root_snapshot().value();
+  Branch branch = first.fork(first_root).value();
+  require(first.advance(branch, tokens), "handle checks: advance failed");
+
+  for (const auto decision : {BranchDecision::Keep, BranchDecision::Discard}) {
+    const std::string name =
+        decision == BranchDecision::Keep ? "KEEP" : "DISCARD";
+    Branch empty_branch;
+    require_error(first.discard_or_keep(empty_branch, decision),
+                  ErrorCode::InvalidHandle, "empty branch " + name);
+    Branch moved_from = first.fork(first_root).value();
+    const Branch moved_to = std::move(moved_from);
+    require_error(first.discard_or_keep(moved_from, decision),
+                  ErrorCode::InvalidHandle, "moved-from branch " + name);
+    require_error(second.discard_or_keep(branch, decision),
+                  ErrorCode::WrongRuntime, "cross-runtime branch " + name);
+    require(branch.valid(), "cross-runtime " + name + " finalized the branch");
+    require_view(first.inspect(branch), tokens.size(), tokens,
+                 "branch after cross-runtime " + name);
+  }
+
+  Branch empty_branch;
+  require_error(first.inspect(empty_branch), ErrorCode::InvalidHandle,
+                "empty branch inspect");
+  require_error(second.inspect(branch), ErrorCode::WrongRuntime,
+                "cross-runtime branch inspect");
+  require_error(second.inspect(first_root), ErrorCode::WrongRuntime,
+                "cross-runtime snapshot inspect");
+  require_error(first.inspect(second_root), ErrorCode::WrongRuntime,
+                "cross-runtime snapshot inspect, other direction");
+  require_view(first.inspect(first_root), 0, std::span<const TokenId>{},
+               "first root after the rejected calls");
+  require_view(second.inspect(second_root), 0, std::span<const TokenId>{},
+               "second root after the rejected calls");
+
+  // The branch is still active in its own runtime and finalizes normally.
+  const auto kept = first.discard_or_keep(branch, BranchDecision::Keep);
+  require(kept && kept.value().has_value(), "handle checks: KEEP failed");
+  require_view(first.inspect(*kept.value()), tokens.size(), tokens,
+               "kept snapshot after the rejected calls");
+}
+
 void test_duplicate_finalization_is_rejected() {
   Runtime runtime(base_config());
   const auto root = runtime.root_snapshot().value();
@@ -759,6 +808,7 @@ int main() {
       test_independent_branches_and_keep();
       test_supplied_tokens_and_atomic_failures();
       test_checked_contexts_and_handles();
+      test_finalize_and_inspect_handle_checks();
       test_duplicate_finalization_is_rejected();
       test_invalid_decision_is_atomic();
       test_full_state_and_logits_match_eager_reference();

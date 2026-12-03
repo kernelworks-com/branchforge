@@ -138,7 +138,7 @@ first matching row determines the code.
 | Position plus token count would exceed `max_position` | `PositionLimit` | unchanged (checked before any token is applied) | `test_supplied_tokens_and_atomic_failures` |
 | A token ID is `>= vocabulary_size` | `InvalidToken` | unchanged (checked before any token is applied) | `test_supplied_tokens_and_atomic_failures` |
 | Allocation fails or `Config::max_live_state_bytes` would be exceeded while computing the new state | `ResourceExhausted` | unchanged; branch Ready at its prior boundary; live storage at its pre-call figures; a retry gives the result of an uninterrupted run | `test_advance_failure_is_atomic_after_partial_candidate_update`, `sweep_public_calls` in `tests/allocation_failure_tests.cpp` |
-| Any other exception while computing | `InternalFailure` | unchanged; branch Ready at its prior boundary | *code only* |
+| Any other exception while computing | `InternalFailure` | unchanged; branch Ready at its prior boundary | `test_backend_exceptions` in `tests/async_sampling_tests.cpp` (test backend) |
 
 The new state is computed on a private copy and published only on success, so
 a failed `advance` never exposes partial state. If the handle was destroyed
@@ -163,7 +163,7 @@ The remaining rows are returned by the call or by `Operation::wait`:
 | Allocation fails or the memory budget would be exceeded | `wait` | `ResourceExhausted` | branch Ready at its prior boundary | `test_budget_exhaustion_is_fail_fast`, `test_injected_failure_rolls_back`, `sweep_async` in `tests/allocation_failure_tests.cpp` |
 | Cancelled before the commit | `wait` | `Cancelled` | branch Ready at its prior boundary | `test_cancel_at_every_lifecycle_point`, `test_cancel_pending_operation` |
 | Runtime destroyed or move-assigned over before the commit | `wait` | `Cancelled` | branch Ready at its prior boundary (no runtime handle can use it any more) | `test_runtime_destroyed_with_operations` |
-| Any other exception while computing | `wait` | `InternalFailure` | branch Ready at its prior boundary | *code only* |
+| Any other exception while computing | `wait` | `InternalFailure` | branch Ready at its prior boundary | `test_backend_exceptions` in `tests/async_sampling_tests.cpp` (test backend) |
 
 Backpressure is fail-fast: no call waits for memory, a budget, or a llama.cpp
 state slot. A branch has at most one outstanding operation, so the queue
@@ -186,7 +186,7 @@ never holds more operations than there are live branches.
 | Position plus `max_tokens` would exceed `max_position`, even if a stop token would end the call earlier | `PositionLimit` | unchanged (checked before sampling) | `test_validation` |
 | Allocation fails or `Config::max_live_state_bytes` would be exceeded while feeding a token | `ResourceExhausted` | unchanged, including the sampling stream; a retry gives the identical result | `test_failure_atomicity`, `test_budget_failure_mid_generation`, `sweep_public_calls` in `tests/allocation_failure_tests.cpp` |
 | Logits from a model backend contain NaN or +inf, or no finite value | `InternalFailure` | unchanged, including the sampling stream | `test_backend_generation` |
-| Any other exception while computing | `InternalFailure` | unchanged | *code only* |
+| Any other exception while computing | `InternalFailure` | unchanged | `test_backend_exceptions` in `tests/async_sampling_tests.cpp` (test backend) |
 
 The configuration rows apply even when `max_tokens` is 0. Tokens chosen
 before a failure are not reported. The synchronous call cannot be cancelled.
@@ -217,7 +217,7 @@ the call itself, with the same codes; no `SampleOperation` is created
 | Logits from a model backend contain NaN or +inf, or no finite value | `wait` | `InternalFailure` | unchanged, including the sampling stream | `test_failures_while_generating` |
 | Cancelled before its last check | `wait` | `Cancelled` | unchanged, including the sampling stream | `test_cancel_at_every_point`, `test_pending_cancel_in_queue` |
 | Runtime destroyed or move-assigned over before the commit | `wait` | `Cancelled` | unchanged (no runtime handle can use it any more) | `test_runtime_destruction_and_moves` |
-| Any other exception while computing | `wait` | `InternalFailure` | unchanged | *code only* |
+| Any other exception while computing | `wait` | `InternalFailure` | unchanged | `test_backend_exceptions` in `tests/async_sampling_tests.cpp` (test backend) |
 
 A generation occupies its worker thread from its first token to its last.
 Operations queued behind it, of either kind, start only when a worker is
@@ -229,7 +229,7 @@ free, so with the default single worker they wait for the whole generation
 | Call and condition | Result | Test |
 |---|---|---|
 | `wait()` on an empty handle | `InvalidHandle` | `test_operation_handle_rules`, `test_empty_handles` |
-| `wait()` when the result cannot be copied | `ResourceExhausted`; a later `wait()` can succeed | `test_wait_copy_failure` in `tests/allocation_failure_tests.cpp` (`Operation`); *code only* for `SampleOperation`, which shares the implementation |
+| `wait()` when the result cannot be copied | `ResourceExhausted`; a later `wait()` can succeed | `test_wait_copy_failure` in `tests/allocation_failure_tests.cpp` (`Operation` and `SampleOperation`) |
 | `status()` on an empty handle | `Failed` | `test_operation_handle_rules`, `test_empty_handles` |
 | `cancel()` on an empty or finished handle | no effect | `test_operation_handle_rules`, `test_runtime_destroyed_with_operations`, `test_empty_handles` |
 
@@ -243,8 +243,8 @@ written for `Operation` in 0.4.0 compiles unchanged
 |---|---|---|---|
 | Runtime is moved-from | `InvalidHandle` | unchanged | `test_moved_from_runtime` |
 | `decision` is neither `Keep` nor `Discard` | `InvalidArgument` | unchanged; handle stays valid | `test_invalid_decision_is_atomic` |
-| Branch handle is empty | `InvalidHandle` | unchanged | *code only* |
-| Branch belongs to another runtime | `WrongRuntime` | unchanged | *code only* |
+| Branch handle is empty | `InvalidHandle` | unchanged | `test_finalize_and_inspect_handle_checks` |
+| Branch belongs to another runtime | `WrongRuntime` | unchanged | `test_finalize_and_inspect_handle_checks` |
 | Another call holds the branch, or an asynchronous operation on it is Pending or Running | `Busy` | unchanged | `require_busy` and `test_keep_discard_race` in `tests/async_tests.cpp` |
 | Branch was already kept or discarded | `StaleHandle` | unchanged | `test_duplicate_finalization_is_rejected` |
 | KEEP cannot allocate the snapshot | `ResourceExhausted` | branch stays Ready and valid with the same state; a retry can succeed. One snapshot id is consumed. | `test_keep_failure_is_atomic`, `sweep_public_calls` in `tests/allocation_failure_tests.cpp` |
@@ -272,30 +272,30 @@ no split index.
 | A test hook forces generation 0 | `InvalidArgument` | unchanged; the forced generation is used up | `test_failed_fork_takes_no_index` |
 | Branch state or record cannot be allocated or copied, or `max_live_state_bytes` would be exceeded (EagerCopy) | `ResourceExhausted` | no branch created; a forced generation (test hook) stays armed for the next fork | `test_failed_fork_takes_no_index`; `test_generation_hook_survives_failed_fork` in `tests/runtime_tests.cpp` and in `tests/allocation_failure_tests.cpp`; `sweep_public_calls` |
 | Registry slot cannot be allocated | `ResourceExhausted` | no branch created and no slot claimed | `sweep_public_calls` in `tests/allocation_failure_tests.cpp` |
-| Any other exception (a model backend) | `InternalFailure` | no branch created | *code only* |
+| Any other exception (a model backend) | `InternalFailure` | no branch created | `test_backend_exceptions` in `tests/async_sampling_tests.cpp` (test backend) |
 
 ### `inspect`, `root_snapshot` and `Runtime::create`
 
 | Operation and condition | `ErrorCode` | Test |
 |---|---|---|
 | `inspect(snapshot)` with an empty snapshot | `InvalidHandle` | `test_checked_contexts_and_handles` |
-| `inspect(snapshot)` from another runtime | `WrongRuntime` | *code only* |
-| `inspect(branch)` with an empty handle | `InvalidHandle` | *code only* |
-| `inspect(branch)` from another runtime | `WrongRuntime` | *code only* |
+| `inspect(snapshot)` from another runtime | `WrongRuntime` | `test_finalize_and_inspect_handle_checks` |
+| `inspect(branch)` with an empty handle | `InvalidHandle` | `test_finalize_and_inspect_handle_checks` |
+| `inspect(branch)` from another runtime | `WrongRuntime` | `test_finalize_and_inspect_handle_checks` |
 | `inspect(branch)` while another call holds the branch (including a concurrent `inspect`) or an asynchronous operation on it is Pending or Running | `Busy` | `require_busy` in `tests/async_tests.cpp` |
 | `inspect(branch)` after KEEP or DISCARD | `StaleHandle` | `test_independent_branches_and_keep` |
 | `inspect` cannot allocate the view | `ResourceExhausted` | `sweep_public_calls` in `tests/allocation_failure_tests.cpp` |
-| `inspect` meets any other exception (a model backend) | `InternalFailure` | *code only* |
+| `inspect` meets any other exception (a model backend) | `InternalFailure` | `test_backend_exceptions` in `tests/async_sampling_tests.cpp` (test backend) |
 | `root_snapshot()` on a moved-from runtime | `InvalidHandle` | `test_moved_from_runtime` |
 | `root_snapshot()` cannot allocate, or `max_live_state_bytes` would be exceeded | `ResourceExhausted` | `test_oversized_config` and `sweep_public_calls` in `tests/allocation_failure_tests.cpp`; `test_budget_exhaustion_eager_fork_and_keep` in `tests/storage_tests.cpp` |
-| `root_snapshot()` meets any other exception (a model backend) | `InternalFailure` | *code only* |
+| `root_snapshot()` meets any other exception (a model backend) | `InternalFailure` | `test_backend_exceptions` in `tests/async_sampling_tests.cpp` (test backend) |
 | `Runtime::create` with `vocabulary_size == 0` | `InvalidArgument` | `test_checked_contexts_and_handles` |
 | `Runtime::create` with `recurrent_width == 0` or an empty `adapter_id` | `InvalidArgument` | `test_oversized_config` in `tests/allocation_failure_tests.cpp` |
 | `Runtime::create` with `recurrent_width` above `PTRDIFF_MAX / 8` or `attention_page_tokens` above `PTRDIFF_MAX / 4` | `InvalidArgument` | `test_oversized_config` in `tests/allocation_failure_tests.cpp` |
 | `Runtime::create` with `async_worker_threads == 0` | `InvalidArgument` | `test_operation_handle_rules` |
 | `Runtime::create` with `window_tokens` above 2^20 | `InvalidArgument` | `test_storage_config_validation` in `tests/storage_tests.cpp`, `test_oversized_config` |
 | `Runtime::create` cannot allocate the runtime | `ResourceExhausted` | `sweep_public_calls` in `tests/allocation_failure_tests.cpp` |
-| A model-backend runtime created with a nonzero `window_tokens` (not reachable through `LlamaCppConfig`, which has no window field) | `InvalidArgument` | *code only* |
+| A model-backend runtime created with a nonzero `window_tokens` (not reachable through `LlamaCppConfig`, which has no window field) | `InvalidArgument` | `test_backend_rejects_window` in `tests/async_sampling_tests.cpp` |
 
 The `Runtime(Config)` constructor throws `std::invalid_argument` for the same
 invalid configurations instead of returning an error

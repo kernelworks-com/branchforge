@@ -623,16 +623,16 @@ void sweep_sample_async(const Config& base) {
             << " failure points in sample_and_advance_async\n";
 }
 
-// Operation::wait copies the stored result; when the copy cannot be
-// allocated it reports ResourceExhausted and a later wait() succeeds.
-void test_wait_copy_failure() {
-  Config config;
-  config.attention_page_tokens = 2;
-  World world(config);
-  const std::array<TokenId, 3> tokens{1, 2, 3};
-  auto operation = world.runtime.advance_async(world.b, tokens).value();
+// Fails every allocation of wait() on the finished `operation` in turn, alone
+// and together with every later one: each such wait() reports
+// ResourceExhausted, and the next wait() returns the stored result.
+template <typename Handle, typename Digest>
+void sweep_wait_copy(const std::string& name, const Handle& operation,
+                     const Digest& digest) {
   const auto expected = operation.wait();
-  require(expected.has_value(), "wait: operation failed");
+  require(expected.has_value(), name + " wait: operation failed");
+  const std::string expected_digest = digest(expected.value());
+  std::size_t points = 0;
   for (const bool persistent : {false, true}) {
     for (std::size_t skip = 0;; ++skip) {
       g_injection = Injection{skip, persistent};
@@ -640,18 +640,42 @@ void test_wait_copy_failure() {
       const auto result = armed([&] { return operation.wait(); });
       g_injection.reset();
       if (!g_fired) {
-        require(result.has_value(), "wait: uninjected wait failed");
+        require(result.has_value(), name + " wait: uninjected wait failed");
         break;
       }
-      require_error(result, ErrorCode::ResourceExhausted, "wait copy failure");
+      ++points;
+      require_error(result, ErrorCode::ResourceExhausted,
+                    name + " wait copy failure");
       const auto again = operation.wait();
-      require(again.has_value() &&
-                  again.value().position == expected.value().position &&
-                  branchforge_test::same_bits(again.value().logits,
-                                              expected.value().logits),
-              "wait after a copy failure differs");
+      require(again.has_value() && digest(again.value()) == expected_digest,
+              name + " wait after a copy failure differs");
     }
   }
+  require(points > 0, name + " wait: no allocation was failed");
+}
+
+// Operation::wait and SampleOperation::wait copy the stored result; when the
+// copy cannot be allocated they report ResourceExhausted and a later wait()
+// succeeds.
+void test_wait_copy_failure() {
+  Config config;
+  config.attention_page_tokens = 2;
+  World world(config);
+  const std::array<TokenId, 3> tokens{1, 2, 3};
+  const auto operation = world.runtime.advance_async(world.b, tokens).value();
+  sweep_wait_copy("Operation", operation,
+                  [](const branchforge::AdvanceResult& result) {
+                    return std::to_string(result.position) + ":" +
+                           logits_digest(result.logits);
+                  });
+  SamplingConfig sampling;
+  sampling.max_tokens = 4;
+  const auto generation =
+      world.runtime.sample_and_advance_async(world.a, sampling).value();
+  sweep_wait_copy("SampleOperation", generation,
+                  [](const branchforge::SampleResult& result) {
+                    return sample_digest(result);
+                  });
 }
 
 // The generation-override test hook is consumed only by a fork that
