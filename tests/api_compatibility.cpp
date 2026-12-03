@@ -115,7 +115,8 @@ int run_api_compatibility_patterns(const Runtime& runtime, Branch& branch) {
                .top_k = 0,
                .top_p = 1.0,
                .max_tokens = 2,
-               .stop_tokens = {}});
+               .stop_tokens = {},
+               .min_p = 0.0});
   if (designated) {
     generations.push_back(std::move(designated).value());
   }

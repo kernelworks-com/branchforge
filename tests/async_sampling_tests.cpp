@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -776,6 +777,40 @@ void test_submission_errors() {
   both(branch, sampling_config([](SamplingConfig& c) { c.top_p = 0.0; }), ErrorCode::InvalidArgument, "top_p 0");
   both(branch, sampling_config([](SamplingConfig& c) { c.top_p = 1.5; }), ErrorCode::InvalidArgument, "top_p above 1");
   both(branch, sampling_config([&](SamplingConfig& c) { c.top_p = kNaN; }), ErrorCode::InvalidArgument, "top_p NaN");
+  both(branch, sampling_config([&](SamplingConfig& c) { c.min_p = kNaN; }), ErrorCode::InvalidArgument, "min_p NaN");
+  both(branch, sampling_config([](SamplingConfig& c) { c.min_p = -0.5; }), ErrorCode::InvalidArgument,
+       "min_p negative");
+  both(branch, sampling_config([](SamplingConfig& c) { c.min_p = 2.0; }), ErrorCode::InvalidArgument,
+       "min_p above 1");
+  both(branch, sampling_config([](SamplingConfig& c) { c.min_p = std::nextafter(1.0, 2.0); }),
+       ErrorCode::InvalidArgument, "min_p nextafter(1, 2)");
+  both(branch, sampling_config([&](SamplingConfig& c) {
+         c.temperature = 0.0;
+         c.min_p = kNaN;
+       }),
+       ErrorCode::InvalidArgument, "min_p NaN under greedy");
+  both(branch, sampling_config([&](SamplingConfig& c) {
+         c.min_p = kNaN;
+         c.stop_tokens = {1000};
+       }),
+       ErrorCode::InvalidArgument, "min_p NaN before a bad stop token");
+  {
+    // The asynchronous call reports the same message as the synchronous one,
+    // and a bad top_p before a bad min_p.
+    const auto messages = [&](const SamplingConfig& config, const std::string& named, const std::string& row) {
+      const auto sync = runtime.sample_and_advance(branch, config);
+      const auto async = runtime.sample_and_advance_async(branch, config);
+      require(!sync && !async && sync.error().message == async.error().message &&
+                  sync.error().message.find(named) != std::string::npos,
+              base + ": " + row + ": messages differ or do not name " + named);
+    };
+    messages(sampling_config([](SamplingConfig& c) { c.min_p = -1.0; }), "min_p", "min_p message");
+    messages(sampling_config([&](SamplingConfig& c) {
+               c.top_p = 0.0;
+               c.min_p = kNaN;
+             }),
+             "top_p", "top_p before min_p");
+  }
   both(branch, sampling_config([](SamplingConfig& c) { c.stop_tokens = {1, 1000}; }), ErrorCode::InvalidToken,
        "stop token outside the vocabulary");
   // Rejected even with max_tokens 0, as by the synchronous call.

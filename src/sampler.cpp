@@ -146,6 +146,10 @@ bool top_p_ok(double top_p) noexcept {
   return !is_nan(top_p) && top_p > 0.0 && top_p <= 1.0;
 }
 
+bool min_p_ok(double min_p) noexcept {
+  return !is_nan(min_p) && min_p >= 0.0 && min_p <= 1.0;
+}
+
 SamplingConfigError check_kernel_rules(const SamplingConfig& config,
                                        std::size_t vocabulary) noexcept {
   if (!temperature_ok(config.temperature)) {
@@ -153,6 +157,9 @@ SamplingConfigError check_kernel_rules(const SamplingConfig& config,
   }
   if (!top_p_ok(config.top_p)) {
     return SamplingConfigError::TopP;
+  }
+  if (!min_p_ok(config.min_p)) {
+    return SamplingConfigError::MinP;
   }
   if (vocabulary > kMaxSamplingVocabulary) {
     return SamplingConfigError::Vocabulary;
@@ -230,6 +237,17 @@ std::uint64_t top_p_threshold(std::uint64_t total, double top_p) noexcept {
   return threshold;
 }
 
+// trunc(min_p * 2^32) * 2^8 for min_p in [0, 1]: the smallest weight that
+// min-p keeps, as a fraction of the maximum weight 2^40. Zero, which disables
+// min-p, for min_p below 2^-32 (and for -0).
+std::uint64_t min_p_weight(double min_p) noexcept {
+  // min_p * 2^32 is exact and at most 2^32, the conversion as in
+  // top_p_threshold.
+  const auto m32 = static_cast<std::uint64_t>(
+      static_cast<std::int64_t>(min_p * 4294967296.0));
+  return m32 << 8;
+}
+
 // The kept set of top-p, as the largest kept order and the kept weight.
 struct Cut {
   std::uint64_t order;
@@ -289,13 +307,15 @@ Cut refine_cut(std::span<const float> logits,
 // Top-k with k at most kHeapTopKLimit and below the number of finite logits
 // (`finite`): finds the k smallest orders, with a bounded max-heap unless
 // there are few finite logits, then applies top-p and the selection to that
-// short list as the 0.4.0 kernel did.
+// short list as the 0.4.0 kernel did, with min-p (`min_weight`, 0 when off)
+// between the two.
 bool sample_small_top_k(std::span<const float> logits,
                         const SamplingConfig& config,
                         std::uint64_t r,
                         std::size_t finite,
                         double lmax,
                         double scale,
+                        std::uint64_t min_weight,
                         TokenId& out,
                         std::vector<Candidate>& candidates) {
   const std::size_t k = config.top_k;
@@ -361,6 +381,19 @@ bool sample_small_top_k(std::span<const float> logits,
     }
     candidates.resize(prefix);
   }
+  if (min_weight != 0) {
+    // min-p after top-p: drop the kept tokens lighter than min_weight and
+    // sum the rest. The maximum (weight 2^40 >= min_weight) always stays.
+    std::size_t heavy = 0;
+    total = 0;
+    for (const Candidate& candidate : candidates) {
+      if (candidate.weight >= min_weight) {
+        candidates[heavy++] = candidate;
+        total += candidate.weight;
+      }
+    }
+    candidates.resize(heavy);
+  }
   std::sort(candidates.begin(), candidates.end(), by_id);
 
   const std::uint64_t target = mulhi64(r, total);
@@ -403,8 +436,9 @@ std::uint64_t fill_weights(std::span<const float> logits,
 }
 
 // Everything else: weights by token id in one pass (only tokens ordered at
-// or before `bound` get one), the top-p cut by histogram, and the selection
-// by one scan in ascending id.
+// or before `bound` get one), the top-p cut by histogram, min-p
+// (`min_weight`, 0 when off) on the tokens top-p kept, and the selection by
+// one scan in ascending id.
 bool sample_by_id(std::span<const float> logits,
                   const SamplingConfig& config,
                   std::uint64_t r,
@@ -412,6 +446,7 @@ bool sample_by_id(std::span<const float> logits,
                   double scale,
                   std::size_t best,
                   std::uint64_t bound,
+                  std::uint64_t min_weight,
                   TokenId& out,
                   SamplerScratch& scratch) {
   const std::size_t vocabulary = logits.size();
@@ -472,13 +507,29 @@ bool sample_by_id(std::span<const float> logits,
     }
   }
 
-  // The maximum logit has weight exactly 2^40 and is always kept, so
-  // total >= 2^40 > target and the loop always selects a token.
+  if (min_weight != 0) {
+    // min-p after top-p: the kept tokens are those top-p kept whose weight
+    // is at least min_weight. The cut above was found with every weight, so
+    // min-p cannot move it; only the total changes.
+    total = 0;
+    for (std::size_t i = 0; i < vocabulary; ++i) {
+      const std::uint64_t weight = weights[i];
+      if (weight >= min_weight &&
+          (!use_top_p ||
+           order_of(std::bit_cast<std::uint32_t>(logits[i]), i) <= cut)) {
+        total += weight;
+      }
+    }
+  }
+
+  // The maximum logit has weight exactly 2^40 and is always kept (min_weight
+  // is at most 2^40), so total >= 2^40 > target and the loop always selects
+  // a token.
   const std::uint64_t target = mulhi64(r, total);
   std::uint64_t cumulative = 0;
   for (std::size_t i = 0; i < vocabulary; ++i) {
     const std::uint64_t weight = weights[i];
-    if (weight == 0 ||
+    if (weight == 0 || (min_weight != 0 && weight < min_weight) ||
         (use_top_p &&
          order_of(std::bit_cast<std::uint32_t>(logits[i]), i) > cut)) {
       continue;
@@ -627,16 +678,17 @@ bool sample_token(std::span<const float> logits,
 
   const double lmax = static_cast<double>(logits[best]);
   const double scale = kLog2E / config.temperature;
+  const std::uint64_t min_weight = min_p_weight(config.min_p);
 
   // Top-k with k at least the number of finite logits keeps every token that
   // can have a nonzero weight and is the same as no top-k.
   if (config.top_k == 0 || config.top_k >= finite) {
     return sample_by_id(logits, config, r, lmax, scale, best,
-                        ~std::uint64_t{0}, out, scratch);
+                        ~std::uint64_t{0}, min_weight, out, scratch);
   }
   if (config.top_k <= kHeapTopKLimit) {
-    return sample_small_top_k(logits, config, r, finite, lmax, scale, out,
-                              scratch.candidates);
+    return sample_small_top_k(logits, config, r, finite, lmax, scale,
+                              min_weight, out, scratch.candidates);
   }
   // Large k: the kept tokens are the finite ones whose order is at most the
   // k-th smallest order, which is unique because orders are distinct. The
@@ -654,8 +706,8 @@ bool sample_token(std::span<const float> logits,
   const auto kth = orders.begin() + (config.top_k - 1);
   std::nth_element(orders.begin(), kth, orders.begin() + count);
   const std::uint64_t bound = *kth;
-  return sample_by_id(logits, config, r, lmax, scale, best, bound, out,
-                      scratch);
+  return sample_by_id(logits, config, r, lmax, scale, best, bound, min_weight,
+                      out, scratch);
 }
 
 }  // namespace branchforge::detail

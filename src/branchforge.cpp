@@ -1818,6 +1818,9 @@ detail::OperationRunner::begin_sample(
           case SamplingConfigError::TopP:
             return make_error(ErrorCode::InvalidArgument,
                               "sampling top_p must be in (0, 1]");
+          case SamplingConfigError::MinP:
+            return make_error(ErrorCode::InvalidArgument,
+                              "sampling min_p must be in [0, 1]");
           case SamplingConfigError::Vocabulary:
             return make_error(ErrorCode::InvalidArgument,
                               "sampling supports at most 2^23 vocabulary "

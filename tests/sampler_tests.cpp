@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -530,6 +531,62 @@ void test_call_splitting(StorageMode mode, std::size_t window) {
   }
 }
 
+// min-p through sample_and_advance: one call equals the public loop with the
+// kernel oracle, min_p below 2^-32 equals min_p 0, min-p changes some
+// generations, and the tokens of all generations, as an FNV-1a digest, equal
+// a golden constant per window size. The constants were produced once by this
+// implementation (see the file comment).
+void test_min_p_generation(StorageMode mode, std::size_t window) {
+  Runtime runtime(make_config(mode, window, 3));
+  const Snapshot p = snapshot_at(runtime, pattern(4, 5));
+  const auto with_min_p = [](SamplingConfig config, double min_p) {
+    config.min_p = min_p;
+    return config;
+  };
+  const std::vector<SamplingConfig> configs = {
+      with_min_p(sampling(1.0, 12), 0.3),
+      with_min_p(sampling(25.0, 12), 0.5),
+      with_min_p(sampling(0.9, 12, 3, 0.6), 0.2),
+      with_min_p(sampling(4.0, 12, 0, 0.95), 0.8),
+      with_min_p(sampling(8.0, 12, 20), 1.0),
+      with_min_p(sampling(0.0, 12), 1.0)};
+  std::uint64_t digest = 0xcbf29ce484222325ULL;
+  bool changed = false;
+  for (std::size_t index = 0; index < configs.size(); ++index) {
+    const std::string context = "min-p config " + std::to_string(index);
+    const SamplingConfig& config = configs[index];
+    const ForkOptions options = seeded(300 + index);
+    Branch whole = take(runtime.fork(p, options), context);
+    Branch loop = take(runtime.fork(p, options), context);
+    Branch off = take(runtime.fork(p, options), context);
+    Branch below = take(runtime.fork(p, options), context);
+    const SampleResult r_whole = sample(runtime, whole, config, context);
+    const LoopResult r_loop =
+        public_loop(runtime, loop, stream(runtime, loop), config);
+    require(same_sample(r_whole, r_loop.result),
+            context + ": sample_and_advance differs from the public loop");
+    const SampleResult r_off =
+        sample(runtime, off, with_min_p(config, 0.0), context + " off");
+    const SampleResult r_below = sample(
+        runtime, below, with_min_p(config, 0x1p-33), context + " below");
+    require(same_sample(r_off, r_below),
+            context + ": min_p 2^-33 differs from min_p 0");
+    changed = changed || !same_sample(r_whole, r_off);
+    for (const TokenId token : r_whole.tokens) {
+      for (int byte = 0; byte < 4; ++byte) {
+        digest ^= (token >> (8 * byte)) & 0xFFU;
+        digest *= 0x100000001b3ULL;
+      }
+    }
+  }
+  require(changed, "min-p changed no generation");
+  const std::uint64_t expected =
+      window == 0 ? 0x524357CB95FF3368ULL : 0x14D49DD2CB2BC27BULL;
+  require(digest == expected,
+          "min-p generation digest " + std::to_string(digest) +
+              " differs from the golden");
+}
+
 // Stop tokens, greedy decoding and max_tokens 0.
 void test_stop_greedy_and_zero(StorageMode mode, std::size_t window) {
   Runtime runtime(make_config(mode, window));
@@ -856,6 +913,39 @@ void test_validation() {
   rejected(sampling(1.0, 1, 0, 0.0), ErrorCode::InvalidArgument, "top_p 0");
   rejected(sampling(1.0, 1, 0, 1.5), ErrorCode::InvalidArgument, "top_p 1.5");
   rejected(sampling(1.0, 1, 0, nan), ErrorCode::InvalidArgument, "top_p NaN");
+  const auto bad_min_p = [&](SamplingConfig sampling_config, double min_p,
+                             const std::string& context,
+                             const std::string& named = "min_p") {
+    sampling_config.min_p = min_p;
+    const Result<SampleResult> result =
+        runtime.sample_and_advance(branch, sampling_config);
+    require_error(result, ErrorCode::InvalidArgument, context);
+    require(result.error().message.find(named) != std::string::npos,
+            context + ": message does not name " + named + ": " +
+                result.error().message);
+    require(same_view(view(runtime, branch), before),
+            context + ": rejected call changed the branch");
+  };
+  bad_min_p(sampling(1.0, 1), nan, "min_p NaN");
+  bad_min_p(sampling(1.0, 1), -1.0, "min_p -1");
+  bad_min_p(sampling(1.0, 1), -std::numeric_limits<double>::denorm_min(),
+            "min_p just below 0");
+  bad_min_p(sampling(1.0, 1), 1.5, "min_p 1.5");
+  bad_min_p(sampling(1.0, 1), std::nextafter(1.0, 2.0), "min_p nextafter(1, 2)");
+  bad_min_p(sampling(1.0, 1), inf, "min_p inf");
+  bad_min_p(sampling(0.0, 1), nan, "min_p NaN under greedy");
+  bad_min_p(sampling(1.0, 0), nan, "min_p NaN with max_tokens 0");
+  bad_min_p(sampling(1.0, 1, 0, 0.0), nan, "bad top_p and min_p", "top_p");
+  bad_min_p(sampling(1.0, 1, 0, 1.0, {32}), nan,
+            "bad min_p before a bad stop token");
+  // -0, 0 and 1 are accepted.
+  for (const double min_p : {-0.0, 0.0, 1.0}) {
+    SamplingConfig edge_config = sampling(1.0, 1);
+    edge_config.min_p = min_p;
+    Branch accepted = take(runtime.fork(root), "min_p edge fork");
+    take(runtime.advance(accepted, pattern(6, 1)), "min_p edge advance");
+    sample(runtime, accepted, edge_config, "min_p edge value accepted");
+  }
   rejected(sampling(1.0, 1, 0, 1.0, {32}), ErrorCode::InvalidToken,
            "stop token outside the vocabulary");
   rejected(sampling(1.0, 5), ErrorCode::PositionLimit,
@@ -903,6 +993,16 @@ void test_validation() {
   Branch large_branch = take(large_runtime.fork(large_root), "large fork");
   require_error(large_runtime.sample_and_advance(large_branch, sampling(1.0, 1)),
                 ErrorCode::InvalidArgument, "vocabulary above 2^23");
+  // A bad min_p is reported before the vocabulary.
+  SamplingConfig large_bad_min_p = sampling(1.0, 1);
+  large_bad_min_p.min_p = -1.0;
+  const Result<SampleResult> large_result =
+      large_runtime.sample_and_advance(large_branch, large_bad_min_p);
+  require_error(large_result, ErrorCode::InvalidArgument,
+                "bad min_p and vocabulary above 2^23");
+  require(large_result.error().message.find("min_p") != std::string::npos,
+          "bad min_p and vocabulary above 2^23: message " +
+              large_result.error().message);
 }
 
 // --- Early stop with the window ----------------------------------------------
@@ -1507,6 +1607,7 @@ int main(int argc, char** argv) {
     test_failed_fork_takes_no_index();
     for_modes_and_windows("Split and Clone samples", test_split_and_clone_samples);
     for_modes_and_windows("call splitting", test_call_splitting);
+    for_modes_and_windows("min-p generation", test_min_p_generation);
     for_modes_and_windows("stop, greedy and zero", test_stop_greedy_and_zero);
     for_modes_and_windows("failure atomicity", test_failure_atomicity);
     for_modes_and_windows("budget failure", test_budget_failure_mid_generation);
