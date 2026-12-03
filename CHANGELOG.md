@@ -24,6 +24,13 @@ package accepts only requests for the same major and minor version.
 - CI: `actions/checkout` 4.2.2 to 7.0.1, `actions/upload-artifact` 4.6.2 to
   7.0.2 and `actions/download-artifact` 4.3.0 to 8.0.2, all of which run on
   Node.js 24. They stay pinned to commit hashes.
+- Tests now cover 14 rows of `docs/SEMANTICS.md` that were marked *code
+  only*: KEEP, DISCARD and `inspect` with empty or foreign handles,
+  `SampleOperation::wait` when its result cannot be copied, a model backend
+  that throws from `root_snapshot`, `fork`, `inspect`, `advance` and
+  generations (synchronous and asynchronous), and a backend runtime created
+  with a window. Four rows that no test can reach without changing the
+  library stay *code only*.
 
 ## [0.5.0] - 2026-12-03
 

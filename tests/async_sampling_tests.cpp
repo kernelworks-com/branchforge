@@ -146,27 +146,45 @@ void step(const std::string& name) {
 // A small deterministic model backend. It applies tokens to a private copy
 // and publishes only on success, calls the checkpoint after every token (fed
 // token, for a generation) and maps its results as the llama.cpp adapter
-// does. With `nan_at` its logits at that position contain a NaN.
+// does. With `nan_at` its logits at that position contain a NaN. throw_next()
+// makes one later call throw instead of returning an error.
 
 class TestBackendState final : public branchforge::detail::BackendState {
  public:
   Tokens tokens;
 };
 
+// Thrown by the test backend for an exception of a type that does not derive
+// from std::exception.
+struct NotAStandardException {};
+
 class TestBackend final : public branchforge::detail::Backend {
  public:
   static constexpr std::uint32_t kVocabulary = 16;
 
+  // The call that throw_next() makes throw. Advance and Generate throw after
+  // they have staged two tokens.
+  enum class Fault { None, MakeRoot, Fork, Advance, Generate, View };
+
   explicit TestBackend(std::optional<std::size_t> nan_at) : nan_at_(nan_at) {}
+
+  // The next call of kind `fault` throws a std::runtime_error, or with
+  // `standard` false a NotAStandardException. Disarmed when it fires.
+  void throw_next(Fault fault, bool standard) {
+    throw_standard_.store(standard, std::memory_order_relaxed);
+    fault_.store(fault, std::memory_order_release);
+  }
 
   Result<std::shared_ptr<branchforge::detail::BackendState>> make_root()
       override {
+    throw_if_armed(Fault::MakeRoot);
     return std::shared_ptr<branchforge::detail::BackendState>(
         std::make_shared<TestBackendState>());
   }
 
   Result<std::shared_ptr<branchforge::detail::BackendState>> fork(
       const branchforge::detail::BackendState& source) override {
+    throw_if_armed(Fault::Fork);
     auto state = std::make_shared<TestBackendState>();
     state->tokens = static_cast<const TestBackendState&>(source).tokens;
     return std::shared_ptr<branchforge::detail::BackendState>(state);
@@ -180,6 +198,9 @@ class TestBackend final : public branchforge::detail::Backend {
     Tokens staged = state.tokens;
     for (std::size_t index = 0; index < tokens.size(); ++index) {
       staged.push_back(tokens[index]);
+      if (index + 1 == 2) {
+        throw_if_armed(Fault::Advance);
+      }
       if (auto error = check(checkpoint, index + 1)) {
         return *error;
       }
@@ -213,6 +234,9 @@ class TestBackend final : public branchforge::detail::Backend {
       }
       staged.push_back(choice.token);
       ++fed;
+      if (fed == 2) {
+        throw_if_armed(Fault::Generate);
+      }
       if (auto error = check(checkpoint, fed)) {
         return *error;
       }
@@ -223,6 +247,7 @@ class TestBackend final : public branchforge::detail::Backend {
 
   StateView view(const branchforge::detail::BackendState& state_ref)
       const override {
+    throw_if_armed(Fault::View);
     const auto& state = static_cast<const TestBackendState&>(state_ref);
     StateView out;
     out.position = state.tokens.size();
@@ -233,6 +258,17 @@ class TestBackend final : public branchforge::detail::Backend {
   std::uint64_t engine_state_bytes() const override { return 0; }
 
  private:
+  void throw_if_armed(Fault here) const {
+    Fault expected = here;
+    if (fault_.compare_exchange_strong(expected, Fault::None,
+                                       std::memory_order_acquire)) {
+      if (throw_standard_.load(std::memory_order_relaxed)) {
+        throw std::runtime_error("test backend failure");
+      }
+      throw NotAStandardException{};
+    }
+  }
+
   static std::optional<Error> check(
       const branchforge::detail::AdvanceCheckpoint& checkpoint,
       std::size_t count) {
@@ -267,6 +303,8 @@ class TestBackend final : public branchforge::detail::Backend {
   }
 
   std::optional<std::size_t> nan_at_;
+  mutable std::atomic<Fault> fault_{Fault::None};
+  std::atomic<bool> throw_standard_{true};
 };
 
 // ---------------------------------------------------------------------------
@@ -1368,6 +1406,122 @@ void test_api_compatibility() {
           context + ": a 0.4.0 usage pattern or the new call failed");
 }
 
+// A model backend that throws while computing, an exception derived from
+// std::exception or of any other type: every call, synchronous or
+// asynchronous, reports InternalFailure and leaves every branch and snapshot
+// as it was. A failed fork creates no branch and takes no split index, and
+// after all the failures the branch generates what a branch that never met
+// one generates.
+void test_backend_exceptions() {
+  using Fault = TestBackend::Fault;
+  SamplingConfig generate;
+  generate.max_tokens = 5;
+  const Tokens more{2, 7, 1};
+
+  // The undisturbed run: fork, kPrefix, generation, on a fresh runtime.
+  Runtime oracle_runtime = make_runtime();
+  const Snapshot oracle_root = take(oracle_runtime.root_snapshot(), "oracle root");
+  Branch oracle = take(oracle_runtime.fork(oracle_root), "oracle fork");
+  take(oracle_runtime.advance(oracle, kPrefix), "oracle prefix");
+  const StateView oracle_view = take(oracle_runtime.inspect(oracle), "oracle view");
+  const SampleResult expected =
+      take(oracle_runtime.sample_and_advance(oracle, generate), "oracle generation");
+
+  for (const bool standard : {true, false}) {
+    const std::string context =
+        where() + " backend exceptions (" +
+        (standard ? "std::runtime_error" : "not a std::exception") + ")";
+    step(context);
+    auto backend = std::make_shared<TestBackend>(std::nullopt);
+    Config config;
+    config.vocabulary_size = TestBackend::kVocabulary;
+    // Exactly room for the generation after kPrefix, so that a failed call
+    // that moved the runtime's own position makes later calls PositionLimit.
+    config.max_position = kPrefix.size() + generate.max_tokens;
+    Runtime runtime = take(
+        branchforge::detail::RuntimeFactory::create(config, backend),
+        context + ": runtime");
+
+    backend->throw_next(Fault::MakeRoot, standard);
+    require_error(runtime.root_snapshot(), ErrorCode::InternalFailure,
+                  context + ": root_snapshot");
+    const Snapshot root = take(runtime.root_snapshot(), context + ": root");
+
+    backend->throw_next(Fault::Fork, standard);
+    require_error(runtime.fork(root), ErrorCode::InternalFailure,
+                  context + ": fork");
+    Branch branch = take(runtime.fork(root), context + ": fork after a failure");
+    take(runtime.advance(branch, kPrefix), context + ": prefix");
+    require(same_view(take(runtime.inspect(branch), context + ": view"),
+                      oracle_view),
+            context + ": the failed fork created a branch or took a split index");
+    const Boundary before = boundary(runtime, branch, context + ": before");
+
+    backend->throw_next(Fault::View, standard);
+    require_error(runtime.inspect(branch), ErrorCode::InternalFailure,
+                  context + ": inspect(branch)");
+    backend->throw_next(Fault::View, standard);
+    require_error(runtime.inspect(root), ErrorCode::InternalFailure,
+                  context + ": inspect(snapshot)");
+    require(take(runtime.inspect(root), context + ": root view").position == 0,
+            context + ": a failed inspect changed the root snapshot");
+    require_same_boundary(boundary(runtime, branch, context + ": after inspect"),
+                          before, context + ": after inspect");
+
+    // Each generation below directly follows a failed advance: it would
+    // report PositionLimit if the failed advance had moved the branch.
+    backend->throw_next(Fault::Advance, standard);
+    require_error(runtime.advance(branch, more), ErrorCode::InternalFailure,
+                  context + ": advance");
+    backend->throw_next(Fault::Generate, standard);
+    require_error(runtime.sample_and_advance(branch, generate),
+                  ErrorCode::InternalFailure, context + ": sample_and_advance");
+    require_same_boundary(
+        boundary(runtime, branch, context + ": after sample_and_advance"),
+        before, context + ": after sample_and_advance");
+
+    backend->throw_next(Fault::Advance, standard);
+    Operation advance =
+        take(runtime.advance_async(branch, more), context + ": advance_async");
+    require_error(advance.wait(), ErrorCode::InternalFailure,
+                  context + ": advance_async wait");
+    require(advance.status() == OperationStatus::Failed,
+            context + ": advance_async status is not Failed");
+    backend->throw_next(Fault::Generate, standard);
+    SampleOperation generation = take(
+        runtime.sample_and_advance_async(branch, generate),
+        context + ": sample_and_advance_async");
+    require_error(generation.wait(), ErrorCode::InternalFailure,
+                  context + ": sample_and_advance_async wait");
+    require(generation.status() == OperationStatus::Failed,
+            context + ": sample_and_advance_async status is not Failed");
+    require_same_boundary(
+        boundary(runtime, branch, context + ": after sample_and_advance_async"),
+        before, context + ": after sample_and_advance_async");
+
+    const SampleResult retry =
+        take(runtime.sample_and_advance(branch, generate), context + ": retry");
+    require(same_result(retry, expected),
+            context + ": the retry differs from an undisturbed generation");
+  }
+}
+
+// A backend runtime has no sliding window: RuntimeFactory rejects a nonzero
+// window_tokens, which LlamaCppConfig cannot set.
+void test_backend_rejects_window() {
+  step("[backend] window_tokens rejected");
+  Config config;
+  config.vocabulary_size = TestBackend::kVocabulary;
+  config.window_tokens = 3;
+  require_error(branchforge::detail::RuntimeFactory::create(
+                    config, std::make_shared<TestBackend>(std::nullopt)),
+                ErrorCode::InvalidArgument, "[backend] window_tokens 3");
+  config.window_tokens = 0;
+  take(branchforge::detail::RuntimeFactory::create(
+           config, std::make_shared<TestBackend>(std::nullopt)),
+       "[backend] window_tokens 0");
+}
+
 void run_suite() {
   test_async_matches_sync();
   test_config_copied();
@@ -1419,6 +1573,8 @@ int main() {
     test_stress(2);
     g_model = Model::Backend;
     run_suite();
+    test_backend_exceptions();
+    test_backend_rejects_window();
     test_stress(3);
   } catch (const std::exception& error) {
     std::cerr << "FAILED: " << error.what() << '\n';
