@@ -877,6 +877,342 @@ void test_frequencies_track_softmax() {
   }
 }
 
+// --- min-p -------------------------------------------------------------------
+//
+// min-p keeps a token iff its weight is at least trunc(min_p * 2^32) * 2^8,
+// applied after top-k and top-p. U = 2^40 is the weight of the maximum.
+
+SamplingConfig min_p_config(std::uint64_t temperature_bits,
+                            std::uint32_t top_k,
+                            std::uint64_t top_p_bits,
+                            double min_p) {
+  SamplingConfig config = config_of(temperature_bits, top_k, top_p_bits);
+  config.min_p = min_p;
+  return config;
+}
+
+// 2^-j as a double.
+double two_to_minus(int j) {
+  return f64(static_cast<std::uint64_t>(1023 - j) << 52);
+}
+
+// Every min_p value of validation, and the checking order.
+void test_min_p_rules() {
+  using E = SamplingConfigError;
+  struct Rule {
+    const char* name;
+    std::uint64_t temperature;
+    std::uint64_t top_p;
+    std::uint64_t min_p;
+    std::size_t vocabulary;
+    E expected;
+  };
+  const std::size_t too_large = (std::size_t{1} << 23) + 1;
+  const Rule rules[] = {
+      {"min_p 0", kT1, kP1, 0, 4, E::None},
+      {"min_p -0", kT1, kP1, 0x8000000000000000ULL, 4, E::None},
+      {"min_p 1", kT1, kP1, 0x3FF0000000000000ULL, 4, E::None},
+      {"min_p 0.5", kT1, kP1, 0x3FE0000000000000ULL, 4, E::None},
+      {"min_p smallest subnormal", kT1, kP1, 1, 4, E::None},
+      {"min_p NaN", kT1, kP1, kDoubleNan, 4, E::MinP},
+      {"min_p negative NaN", kT1, kP1, 0xFFF8000000000000ULL, 4, E::MinP},
+      {"min_p -1", kT1, kP1, kNegOne, 4, E::MinP},
+      {"min_p -smallest subnormal", kT1, kP1, 0x8000000000000001ULL, 4,
+       E::MinP},
+      {"min_p 1.5", kT1, kP1, 0x3FF8000000000000ULL, 4, E::MinP},
+      {"min_p nextafter(1, 2)", kT1, kP1, 0x3FF0000000000001ULL, 4, E::MinP},
+      {"min_p +inf", kT1, kP1, kDoubleInf, 4, E::MinP},
+      {"min_p -inf", kT1, kP1, kDoubleNegInf, 4, E::MinP},
+      // Validated under greedy too, like top_p.
+      {"min_p NaN at T=0", kT0, kP1, kDoubleNan, 4, E::MinP},
+      {"min_p 2 at T=-0", kTNegZero, kP1, 0x4000000000000000ULL, 4, E::MinP},
+      // Order: temperature, top_p, min_p, vocabulary, stop tokens.
+      {"bad T and min_p", kNegOne, kP1, kDoubleNan, 4, E::Temperature},
+      {"bad top_p and min_p", kT1, 0, kDoubleNan, 4, E::TopP},
+      {"bad top_p and min_p, both above 1", kT1, 0x3FF0000000000001ULL,
+       0x3FF0000000000001ULL, 4, E::TopP},
+      {"bad min_p and vocabulary", kT1, kP1, kNegOne, too_large, E::MinP},
+      {"good min_p, bad vocabulary", kT1, kP1, 0x3FE0000000000000ULL,
+       too_large, E::Vocabulary},
+  };
+  for (const Rule& rule : rules) {
+    SamplingConfig config =
+        min_p_config(rule.temperature, 0, rule.top_p, f64(rule.min_p));
+    const E got = check_sampling_config(config, rule.vocabulary);
+    check(got == rule.expected,
+          std::string(rule.name) + ": rule gave " +
+              std::to_string(static_cast<int>(got)));
+    // Bad min_p before a bad stop token.
+    config.stop_tokens = {static_cast<TokenId>(rule.vocabulary)};
+    const E with_stop = check_sampling_config(config, rule.vocabulary);
+    check(with_stop == (rule.expected == E::None ? E::StopToken : rule.expected),
+          std::string(rule.name) + ": with a bad stop token gave " +
+              std::to_string(static_cast<int>(with_stop)));
+    // sample_token rejects what validation rejects, leaving `out` alone.
+    if (rule.vocabulary == 4) {
+      const std::vector<float> logits =
+          logits_from({int_bits(0), int_bits(1), int_bits(1), int_bits(-1)});
+      config.stop_tokens.clear();
+      TokenId token = 777;
+      const bool ok = sample_token(logits, config, 0, token);
+      check(ok == (rule.expected == E::None) && (ok || token == 777),
+            std::string(rule.name) + ": sample_token agrees with validation");
+    }
+  }
+}
+
+// Integer logits at T = log2(e) have weight exactly 2^(40 - distance); with
+// the maximum at 2^-40 instead of 0, a logit -j is at distance j + 2^-40 and
+// weighs exactly 2^(40 - j) - 1 (checked here). min_p = 2^-j has threshold
+// 2^(40 - j): it keeps the first and drops the second, for j = 1..32. Logits
+// {max, -j} and 4098 tokens at -60 (weight 0) with r = ~0 select id 1 when
+// it is kept, id 0 otherwise; top-k 0, 2 and 4097 run the three paths.
+void test_min_p_powers_of_two() {
+  const std::uint32_t tiny = 0x2B800000U;  // 2^-40 as a float
+  for (int j = 1; j <= 32; ++j) {
+    const std::uint64_t exact = std::uint64_t{1} << (40 - j);
+    check(weight_q40(static_cast<double>(j)) == exact,
+          "weight at distance " + std::to_string(j));
+    check(weight_q40(static_cast<double>(j) + 0x1p-40) == exact - 1,
+          "weight at distance " + std::to_string(j) + " + 2^-40");
+    std::vector<std::uint32_t> bits(4100, int_bits(-60));
+    bits[0] = int_bits(0);
+    bits[1] = int_bits(-j);
+    const std::vector<float> keeps = logits_from(bits);
+    bits[0] = tiny;
+    const std::vector<float> drops = logits_from(bits);
+    const std::string name = "min_p 2^-" + std::to_string(j);
+    for (const std::uint32_t top_k : {0U, 2U, 4097U}) {
+      const std::string label = name + " top_k " + std::to_string(top_k);
+      const SamplingConfig config =
+          min_p_config(kTLog2E, top_k, kP1, two_to_minus(j));
+      expect_tokens(keeps, config, {{~0ULL, 1}, {0, 0}},
+                    label + " keeps weight 2^(40-j)", Runs::Scratch);
+      expect_tokens(drops, config, {{~0ULL, 0}, {0, 0}},
+                    label + " drops weight 2^(40-j) - 1", Runs::Scratch);
+      // One ulp above 2^-j truncates to the same threshold; one ulp below
+      // truncates to 2^(40-j) - 2^8, which keeps 2^(40-j) - 1.
+      const double above = f64(std::bit_cast<std::uint64_t>(two_to_minus(j)) + 1);
+      const double below = f64(std::bit_cast<std::uint64_t>(two_to_minus(j)) - 1);
+      expect_tokens(keeps, min_p_config(kTLog2E, top_k, kP1, above),
+                    {{~0ULL, 1}}, label + " +1 ulp keeps 2^(40-j)",
+                    Runs::Scratch);
+      expect_tokens(drops, min_p_config(kTLog2E, top_k, kP1, above),
+                    {{~0ULL, 0}}, label + " +1 ulp drops 2^(40-j) - 1",
+                    Runs::Scratch);
+      expect_tokens(drops, min_p_config(kTLog2E, top_k, kP1, below),
+                    {{~0ULL, 1}}, label + " -1 ulp keeps 2^(40-j) - 1",
+                    Runs::Scratch);
+    }
+  }
+  // Threshold weight 2^8 * k for min_p = k * 2^-32: with k = 2^24 + 1 the
+  // threshold 2^32 + 2^8 lies between the weights 2^32 (logit -8) and
+  // 2^33 (logit -7).
+  const double k_value = static_cast<double>((1U << 24) + 1) * 0x1p-32;
+  expect_tokens(logits_from({int_bits(0), int_bits(-7), int_bits(-8)}),
+                min_p_config(kTLog2E, 0, kP1, k_value),
+                {{~0ULL, 1}, {0, 0}},
+                "min_p (2^24 + 1) * 2^-32 keeps 2^33, drops 2^32",
+                Runs::Scratch);
+
+  // Below 2^-32 nothing is removed: logit -39 weighs 2 and is kept with
+  // min_p 2^-33 or -0, dropped with min_p 2^-32 (threshold 2^8). Logits
+  // {0, -39}: r = ~0 selects id 1 iff it is kept.
+  const std::vector<float> light = logits_from({int_bits(0), int_bits(-39)});
+  check(weight_q40(39.0) == 2, "weight at distance 39");
+  for (const double no_op : {two_to_minus(33), -0.0, 0.0, f64(1),
+                             f64(0x3DEFFFFFFFFFFFFFULL)}) {
+    expect_tokens(light, min_p_config(kTLog2E, 0, kP1, no_op), {{~0ULL, 1}},
+                  "min_p below 2^-32 is a no-op");
+  }
+  expect_tokens(light, min_p_config(kTLog2E, 0, kP1, two_to_minus(32)),
+                {{~0ULL, 0}}, "min_p 2^-32 drops weight 2", Runs::Scratch);
+}
+
+// min_p = 1 keeps exactly the tokens of weight 2^40: the tied maxima and any
+// token less than 2^-40 below them (at scale 1). Ids: 0 at -1 (dropped),
+// 1 and 2 at 0, 3 at -2^-41 (y = 2^-41, weight 2^40, kept), 4 at -2^-40
+// (weight 2^40 - 1, dropped). Total 3U; target = floor(3r / 2^24).
+void test_min_p_one() {
+  const std::vector<float> logits =
+      logits_from({int_bits(-1), int_bits(0), int_bits(0), 0xAB000000U,
+                   0xAB800000U});
+  check(weight_q40(0x1p-41) == (std::uint64_t{1} << 40),
+        "weight at distance 2^-41");
+  for (const std::uint32_t top_k : {0U, 4U}) {
+    const std::string label = "min_p 1 top_k " + std::to_string(top_k);
+    expect_tokens(logits, min_p_config(kTLog2E, top_k, kP1, 1.0),
+                  {{0, 1},
+                   {0x5555555555555555ULL, 1},
+                   {0x5555555555555556ULL, 2},
+                   {0xAAAAAAAAAAAAAAAAULL, 2},
+                   {0xAAAAAAAAAAAAAAABULL, 3},
+                   {~0ULL, 3}},
+                  label, Runs::Scratch);
+  }
+  // top-k 2 leaves the two tied maxima. top-p 1/4 of the total 4.5U - 1
+  // keeps ids 1 and 2.
+  expect_tokens(logits, min_p_config(kTLog2E, 2, kP1, 1.0),
+                {{0, 1}, {~0ULL, 2}}, "min_p 1 after top-k 2", Runs::Scratch);
+  expect_tokens(logits, min_p_config(kTLog2E, 0, kP025, 1.0),
+                {{0, 1}, {~0ULL, 2}}, "min_p 1 after top-p 1/4",
+                Runs::Scratch);
+}
+
+// Order and total. Logit 0 at id 0 (U), -1 at id 1 (U/2), and 64 tokens at
+// -6 (U/64 each, U in all) at ids 2..65; total 2.5U. With top-p 5/8 the
+// threshold is 2.5U * 5/8 = 1.5625U: top-p keeps ids 0 to 5, and min_p 1/32
+// (threshold U/32) then removes ids 2 to 5, so r = ~0 selects id 1 (id 5
+// without min-p). Applying min-p first would leave a total of 1.5U, a top-p
+// threshold of 0.9375U and only id 0. The kept total is 1.5U, so
+// target = floor(1.5U * r / 2^64) selects id 1 from r = 2^65 / 3 (rounded
+// up); a total left at 2.5U would select no token for r = ~0. Without top-p,
+// min_p 1/32 keeps the same two tokens. The padding at -50 (weight 0) adds
+// 5000 finite logits so that the same cases run with no top-k, top-k 66 (up
+// to 4096) and top-k 4097.
+void test_min_p_order_and_total() {
+  std::vector<std::uint32_t> bits(66, int_bits(-6));
+  bits[0] = int_bits(0);
+  bits[1] = int_bits(-1);
+  bits.insert(bits.end(), 5000, int_bits(-50));
+  const std::vector<float> logits = logits_from(bits);
+  const double one_32 = two_to_minus(5);
+  for (const std::uint32_t top_k : {0U, 66U, 4097U}) {
+    const std::string label = "order top_k " + std::to_string(top_k);
+    expect_tokens(logits, min_p_config(kTLog2E, top_k, kP0625, one_32),
+                  {{0, 0}, {0xAAAAAAAAAAAAAAAAULL, 0},
+                   {0xAAAAAAAAAAAAAAABULL, 1}, {~0ULL, 1}},
+                  label + ": top-p then min-p", Runs::Scratch);
+    expect_tokens(logits, min_p_config(kTLog2E, top_k, kP1, one_32),
+                  {{0, 0}, {0xAAAAAAAAAAAAAAAAULL, 0},
+                   {0xAAAAAAAAAAAAAAABULL, 1}, {~0ULL, 1}},
+                  label + ": min-p alone recomputes the total", Runs::Scratch);
+    // Without min-p top-p keeps ids 0, 1 and the four -6 tokens up to id 5.
+    expect_tokens(logits, min_p_config(kTLog2E, top_k, kP0625, 0.0),
+                  {{~0ULL, 5}}, label + ": top-p alone", Runs::Scratch);
+    // min_p 1/128 keeps the -6 tokens (U/64 >= U/128).
+    expect_tokens(logits, min_p_config(kTLog2E, top_k, kP1, two_to_minus(7)),
+                  {{~0ULL, 65}}, label + ": min_p 1/128 keeps all",
+                  Runs::Scratch);
+  }
+}
+
+// Temperature 0 ignores min-p: the lowest-id maximum whatever min_p and r.
+void test_min_p_greedy() {
+  const std::vector<float> logits =
+      logits_from({int_bits(1), int_bits(3), int_bits(3), int_bits(2)});
+  for (const double min_p : {0.0, two_to_minus(32), 0.5, 1.0}) {
+    for (const std::uint64_t temperature : {kT0, kTNegZero}) {
+      for (const std::uint32_t top_k : {0U, 2U}) {
+        expect_tokens(logits, min_p_config(temperature, top_k, kP05, min_p),
+                      {{0, 1}, {0x8000000000000000ULL, 1}, {~0ULL, 1}},
+                      "greedy ignores min_p", Runs::Scratch);
+      }
+    }
+  }
+}
+
+// A sweep like test_generated_digest with min_p on, reduced to one digest.
+// Its constant was computed by the brute-force implementation of the rule in
+// tests/sampler_differential_tests.cpp (copied into a separate program), not
+// by the kernel. Vocabularies of 4200 to 6000 every 64th case reach top-k
+// above 4096.
+void test_min_p_digest() {
+  const std::uint64_t temperatures[] = {
+      kT0, kT1em6, kT07, kT1, kT1, kTLog2E, kTLog2E,
+      0x401C000000000000ULL,  // 7
+      kT1e6, kTMinValid, kNegOne};
+  const std::uint64_t top_ps[] = {kP1, kP1, kP09, kP05, kPTiny, kP075,
+                                  kPOneUlpBelowOne, 0};
+  const std::uint64_t min_ps[] = {
+      0x3FA999999999999AULL,  // 0.05
+      0x3FB999999999999AULL,  // 0.1
+      0x3FE0000000000000ULL,  // 0.5
+      0x3FF0000000000000ULL,  // 1
+      0x3DF0000000000000ULL,  // 2^-32
+      0x3DE0000000000000ULL,  // 2^-33
+      0x3F50000000000000ULL,  // 2^-10
+      0x3F50000000000001ULL,  // 2^-10 + 1 ulp
+      0x3F4FFFFFFFFFFFFFULL,  // 2^-10 - 1 ulp
+      0x8000000000000000ULL,  // -0
+      0x3FF0000000000001ULL,  // invalid
+      kDoubleNan,             // invalid
+  };
+  // The high bits of the LCG: its low bits have short periods.
+  const auto pick = [](Lcg& lcg) { return lcg.next() >> 24; };
+  Lcg rng{20261203};
+  Fnv digest;
+  int accepted = 0;
+  std::vector<std::uint32_t> bits;
+  for (int c = 0; c < 4000; ++c) {
+    const bool large = c % 64 == 0;
+    const std::size_t vocabulary =
+        large ? 4200 + pick(rng) % 1801 : 1 + pick(rng) % 300;
+    bits.clear();
+    for (std::size_t i = 0; i < vocabulary; ++i) {
+      const std::uint64_t r = rng.next();
+      std::uint32_t b = 0;
+      switch (r >> 62) {
+        case 0:  // integers 0 to -15
+          b = int_bits(-static_cast<int>((r >> 8) % 16));
+          break;
+        case 1:  // magnitudes in [2^-7, 2^8)
+          b = static_cast<std::uint32_t>((((r >> 40) & 1) << 31) |
+                                         ((120 + (r >> 8) % 15) << 23) |
+                                         ((r >> 20) & 0x7FFFFF));
+          break;
+        case 2:  // tie with an earlier logit
+          b = bits.empty() ? kPosZero : bits[(r >> 8) % bits.size()];
+          break;
+        default:
+          b = (r >> 8) % 8 == 0 ? kNegInf
+                                : int_bits(static_cast<int>((r >> 12) % 7) - 3);
+          break;
+      }
+      bits.push_back(b);
+    }
+    const std::uint64_t temperature =
+        temperatures[pick(rng) % std::size(temperatures)];
+    std::uint32_t top_k = 0;
+    switch (pick(rng) % 4) {
+      case 0:
+        top_k = static_cast<std::uint32_t>(1 + pick(rng) % 12);
+        break;
+      case 1:
+        top_k = static_cast<std::uint32_t>(
+            large ? 4097 + pick(rng) % 100 : 1 + pick(rng) % vocabulary);
+        break;
+      default:
+        break;
+    }
+    const std::uint64_t top_p = top_ps[pick(rng) % std::size(top_ps)];
+    const double min_p = f64(min_ps[pick(rng) % std::size(min_ps)]);
+    const std::uint64_t r = rng.next();
+    const std::vector<float> logits = logits_from(bits);
+    TokenId token = 0;
+    if (sample_token(logits, min_p_config(temperature, top_k, top_p, min_p), r,
+                     token, shared_scratch)) {
+      ++accepted;
+      digest.mix(token);
+    } else {
+      digest.mix(~0ULL);
+    }
+  }
+  check(accepted == 2622,
+        "min-p generated cases accepted: " + std::to_string(accepted));
+  check(digest.hash == 0x8F923A178EDF6532ULL,
+        "min-p generated case digest " + hex(digest.hash));
+}
+
+void test_min_p() {
+  test_min_p_rules();
+  test_min_p_powers_of_two();
+  test_min_p_one();
+  test_min_p_order_and_total();
+  test_min_p_greedy();
+  test_min_p_digest();
+}
+
 }  // namespace
 
 int main() {
@@ -891,6 +1227,7 @@ int main() {
     test_split_stream();
     test_frequencies_track_softmax();
     test_exact_boundaries();
+    test_min_p();
   } catch (const std::exception& exception) {
     std::cerr << "branchforge_sampler_kernel_tests: " << exception.what() << '\n';
     return 1;

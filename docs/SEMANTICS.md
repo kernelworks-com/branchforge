@@ -180,6 +180,7 @@ never holds more operations than there are live branches.
 | Branch was kept or discarded | `StaleHandle` | unchanged | `test_validation` |
 | `temperature` negative, NaN, infinite, or so small that `1.4426950408889634 / temperature` is not finite | `InvalidArgument` | unchanged | `test_validation` |
 | `top_p` NaN or outside (0, 1] | `InvalidArgument` | unchanged | `test_validation` |
+| `min_p` NaN or outside [0, 1] (also with temperature 0 or `max_tokens` 0; a bad `top_p` is reported first) | `InvalidArgument` | unchanged | `test_validation`; `test_min_p_rules` in `tests/sampler_kernel_tests.cpp` |
 | `vocabulary_size` above 2^23 | `InvalidArgument` | unchanged | `test_validation` |
 | A stop token `>= vocabulary_size` | `InvalidToken` | unchanged | `test_validation` |
 | `max_tokens >= 1` on a model-backend state without logits (llama.cpp at position 0) | `InvalidArgument` | unchanged | `test_backend_streams_and_defaults`; `test_generation_stop_tokens_and_zero` in `tests/llama_cpp_tests.cpp` |
@@ -190,6 +191,22 @@ never holds more operations than there are live branches.
 
 The configuration rows apply even when `max_tokens` is 0. Tokens chosen
 before a failure are not reported. The synchronous call cannot be cancelled.
+
+Token choice with `min_p` (the rule is in
+[How a token is chosen](REFERENCE.md#how-a-token-is-chosen)):
+
+| Behaviour | Test |
+|---|---|
+| Kept set and token equal a brute-force implementation of the rule (full sort, top-k prefix, top-p prefix, then weight >= threshold, selection in ID order) on all three kernel paths (no top-k, top-k up to 4096, larger top-k), with top-p off and on | `min_p_brute_force_cases` in `tests/sampler_differential_tests.cpp` |
+| `min_p` 2^-j keeps weight 2^(40-j) and removes 2^(40-j) - 1 (j = 1..32); one ulp above 2^-j keeps the same set, one ulp below keeps 2^(40-j) - 1 | `test_min_p_powers_of_two` |
+| `min_p` 1 keeps exactly the tokens of the largest weight, ties included | `test_min_p_one` |
+| Top-p's cut is found before min-p removes tokens; the kept total is recomputed after min-p | `test_min_p_order_and_total` |
+| Temperature 0 ignores `min_p` | `test_min_p_greedy` |
+| `min_p` below 2^-32, and -0, give the result of the 0.4.0 routine | `test_min_p_powers_of_two`; `min_p_below_resolution_cases` in `tests/sampler_differential_tests.cpp`; `test_min_p_generation` in `tests/sampler_tests.cpp` |
+| A threshold at or below every kept weight changes nothing | `min_p_metamorphic_cases` in `tests/sampler_differential_tests.cpp` |
+| Golden digests with `min_p` on, kernel and `sample_and_advance` | `test_min_p_digest` in `tests/sampler_kernel_tests.cpp`, `test_min_p_generation` in `tests/sampler_tests.cpp` |
+
+The tests named without a file are in `tests/sampler_kernel_tests.cpp`.
 
 ### `sample_and_advance_async(branch, config)`
 
@@ -207,7 +224,7 @@ the call itself, with the same codes; no `SampleOperation` is created
 | Branch belongs to another runtime | call | `WrongRuntime` | unchanged | `test_submission_errors` |
 | Another call holds the branch, or an asynchronous advance or generation on it is Pending or Running | call | `Busy` | unchanged | `test_submission_errors`, `require_busy` in `tests/async_sampling_tests.cpp` |
 | Branch was kept or discarded | call | `StaleHandle` | unchanged | `test_submission_errors` |
-| `temperature`, `top_p` or `vocabulary_size` as for `sample_and_advance` | call | `InvalidArgument` | unchanged | `test_submission_errors` |
+| `temperature`, `top_p`, `min_p` or `vocabulary_size` as for `sample_and_advance` | call | `InvalidArgument` | unchanged | `test_submission_errors` |
 | A stop token `>= vocabulary_size` | call | `InvalidToken` | unchanged | `test_submission_errors` |
 | `max_tokens >= 1` on a model-backend state without logits | call | `InvalidArgument` | unchanged | `test_submission_errors` (test backend) |
 | Position plus `max_tokens` would exceed `max_position`, even if a stop token would end the generation earlier | call | `PositionLimit` | unchanged | `test_submission_errors` |

@@ -9,6 +9,18 @@ package accepts only requests for the same major and minor version.
 
 ### Added
 
+- `SamplingConfig::min_p` (default 0, off): after temperature, top-k and
+  top-p, keep only the tokens whose weight is at least `min_p` times the
+  largest weight, as `floor(min_p * 2^32) * 2^8` against the kernel's
+  integer weights (the largest is 2^40). It must be in [0, 1]; NaN or a value
+  outside that range is `InvalidArgument` ("sampling min_p must be in
+  [0, 1]"), checked after `top_p` and before the vocabulary size, also at
+  temperature 0, where min-p is otherwise ignored. Values below 2^-32 act
+  as 0. Top-p's cut is found before min-p removes anything, and each sampled
+  token still uses exactly one draw. With `min_p` off every result is the
+  same as before. Min-p is applied after temperature, as in Hugging Face
+  transformers; llama.cpp's default sampler order applies it before
+  temperature. Both run it after top-k and top-p, as here.
 - Sliding-window cases in `branchforge_benchmark`: the same workload at
   P=4096 with `window_tokens` 0, 256, 4096 and 65536, reporting fork, first
   advance and steady advance cost, the steady advance ratio against the
@@ -21,6 +33,10 @@ package accepts only requests for the same major and minor version.
 
 ### Changed
 
+- `SamplingConfig` has a new last member, `min_p`, so its layout changed and
+  code built against 0.5.0 must be rebuilt. Code that names every member in
+  a designated initializer must add `.min_p` (after `.stop_tokens`), or
+  GCC and Clang warn under `-Wmissing-field-initializers`.
 - CI: `actions/checkout` 4.2.2 to 7.0.1, `actions/upload-artifact` 4.6.2 to
   7.0.2 and `actions/download-artifact` 4.3.0 to 8.0.2, all of which run on
   Node.js 24. They stay pinned to commit hashes.

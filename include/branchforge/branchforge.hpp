@@ -227,7 +227,8 @@ struct ForkOptions {
 // every platform for the same logits and random value.
 struct SamplingConfig {
   // 0 (or -0) selects greedy decoding: the maximum logit, lowest id on ties;
-  // top_k and top_p are then ignored. Must not be negative, NaN or infinite.
+  // top_k, top_p and min_p are then ignored (but still validated). Must not
+  // be negative, NaN or infinite.
   double temperature = 1.0;
   // Keep only the k most likely tokens; 0 disables top-k.
   std::uint32_t top_k = 0;
@@ -240,6 +241,12 @@ struct SamplingConfig {
   // A sampled token in this list ends the call. It is reported in
   // SampleResult::stop_token and is not fed to the branch.
   std::vector<TokenId> stop_tokens;
+  // Applied after temperature, top-k and top-p: of the tokens they keep,
+  // keep only those whose weight is at least this fraction of the largest
+  // weight. In [0, 1]; 0 (or -0) disables min-p, and so does any value below
+  // 2^-32, the resolution of the rule (see docs/REFERENCE.md). 1 keeps only
+  // the tokens whose weight equals the maximum's.
+  double min_p = 0.0;
 };
 
 struct SampleResult {
@@ -582,7 +589,8 @@ class Runtime {
   // Errors: handle, runtime, Busy and StaleHandle errors as for advance;
   // InvalidArgument for a temperature that is negative, NaN, infinite or so
   // small that 1.4426950408889634 / temperature is not finite, for top_p
-  // outside (0, 1], for a vocabulary above 2^23, or for max_tokens >= 1 on a
+  // outside (0, 1], for min_p NaN or outside [0, 1] (checked in that order),
+  // for a vocabulary above 2^23, or for max_tokens >= 1 on a
   // backend state without logits; InvalidToken for a stop token outside the
   // vocabulary; PositionLimit when position + max_tokens exceeds
   // Config::max_position (checked before sampling, whether or not a stop

@@ -159,11 +159,12 @@ auto generated = runtime.sample_and_advance(branch.value(), sampling);
 
 | `SamplingConfig` field | Default | Meaning |
 |---|---|---|
-| `temperature` | 1.0 | 0 (or -0) is greedy decoding: the largest logit, lowest token ID on ties; `top_k` and `top_p` are then ignored. Otherwise it must be positive and finite, and `1.4426950408889634 / temperature` must be finite. |
+| `temperature` | 1.0 | 0 (or -0) is greedy decoding: the largest logit, lowest token ID on ties; `top_k`, `top_p` and `min_p` are then ignored (but still validated). Otherwise it must be positive and finite, and `1.4426950408889634 / temperature` must be finite. |
 | `top_k` | 0 | Keep only the k most likely tokens; 0 turns top-k off. |
 | `top_p` | 1.0 | Keep the smallest set of most likely tokens whose weight reaches this fraction of the total; must be in (0, 1], and 1 turns top-p off. |
 | `max_tokens` | 1 | Most tokens one call feeds. 0 is legal: nothing is drawn and the current logits are returned. |
 | `stop_tokens` | empty | A sampled token in this list ends the call. It is reported in `SampleResult::stop_token` and not fed. |
+| `min_p` | 0.0 | After top-k and top-p, keep only the tokens whose weight is at least this fraction of the largest weight; must be in [0, 1], and 0 (or -0) turns min-p off. Values below 2^-32 also turn it off (see [How a token is chosen](#how-a-token-is-chosen)). 1 keeps only the tokens whose weight equals the largest. |
 
 `SampleResult` holds the branch `position` after the call, the fed `tokens`,
 the optional `stop_token`, and the `logits` at that position (the values
@@ -202,6 +203,7 @@ Errors, in the order they are checked:
 | Branch was kept or discarded | `StaleHandle` |
 | Temperature negative, NaN, infinite, or so small that `1.4426950408889634 / temperature` is not finite | `InvalidArgument` |
 | `top_p` NaN or outside (0, 1] | `InvalidArgument` |
+| `min_p` NaN or outside [0, 1] | `InvalidArgument` |
 | `Config::vocabulary_size` above 2^23 | `InvalidArgument` |
 | A stop token `>= vocabulary_size` | `InvalidToken` |
 | `max_tokens >= 1` on a backend state with no logits (a llama.cpp branch at position 0) | `InvalidArgument` |
@@ -285,9 +287,26 @@ It is implemented in [`src/sampler.cpp`](../src/sampler.cpp):
    (ascending). Top-k keeps the first k of that ranking. Top-p then keeps the
    shortest prefix of the remaining ranking whose weight sum reaches
    `ceil(total * floor(top_p * 2^32) / 2^32)`, and always at least one token.
-6. The chosen token is the first kept token, in ascending ID order, whose
+   `total` is the weight sum of the tokens top-k kept.
+6. Min-p then keeps, of the tokens top-p kept, those whose weight is at least
+   `floor(min_p * 2^32) * 2^8`. The largest weight is exactly 2^40, so this is
+   `min_p` times the largest weight, rounded down to a multiple of 2^8. A
+   `min_p` below 2^-32 gives 0, which keeps every token, the same as
+   `min_p` 0; the token with the largest weight is always kept. Top-p's cut
+   is found before min-p removes anything, so min-p never changes which
+   tokens top-p keeps, only removes some of them.
+7. The chosen token is the first kept token, in ascending ID order, whose
    running weight sum exceeds `floor(r * total / 2^64)`, where `r` is the
-   64-bit random value and `total` the kept weight.
+   64-bit random value and `total` the weight sum of the tokens kept by the
+   last step.
+
+The filters run in the order temperature, top-k, top-p, min-p, and every
+choice uses exactly one draw whichever are on. Min-p is applied after
+temperature, as Hugging Face transformers does, so the temperature changes
+which tokens it keeps; llama.cpp's default sampler order applies min-p
+before temperature, so the same `min_p` can keep a different set there at
+temperatures other than 1. In both of those, as here, min-p runs after top-k
+and top-p.
 
 Stop tokens take part in the selection like any other token. The vocabulary
 is limited to 2^23 tokens so that the weight sums fit in 64 bits. The
@@ -310,7 +329,9 @@ Top-p does not sort the candidates: it sums their weights in a 4096-bucket
 histogram of the ranking and sorts only the few tokens left after refining
 the bucket that holds the cut. Top-k up to 4096 keeps a bounded heap. These
 change only the speed: the kept set and the chosen token follow the rules
-above exactly, as in 0.4.0. One `sample_and_advance` call reuses its working
+above exactly, as in 0.4.0. With `min_p` off (0, or below 2^-32) every
+result equals 0.4.0's; the tests check this against a frozen copy of the
+0.4.0 routine. One `sample_and_advance` call reuses its working
 memory for every token: at most 12 bytes per vocabulary entry plus 96 KiB,
 about 1.6 MiB at 131,072 tokens. Measured costs per sampled token are in
 [the benchmark page](BENCHMARKS.md#sampling-kernel-timing).
