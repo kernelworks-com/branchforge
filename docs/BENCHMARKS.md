@@ -4,7 +4,9 @@
 CPU runtime cost in time and bytes on one branching workload. It runs on the
 deterministic toy backend, so it measures the runtime's storage and lifecycle
 bookkeeping only. It says nothing about inference speed or memory with a real
-model, and no such benefit is claimed.
+model, and no such benefit is claimed. A second, smaller grid runs the same
+workload with the toy model's [sliding window](REFERENCE.md#sliding-window)
+on; see [sliding-window cases](#sliding-window-cases).
 
 ## What is measured
 
@@ -23,7 +25,7 @@ Reported for each mode:
 | Column | Meaning |
 |---|---|
 | fork | Time of step 2 divided by N. |
-| first advance | Time of the first one-token `advance` of every sibling, divided by N. In Shared mode this is where the recurrent state is copied. |
+| first advance | Time of the first one-token `advance` of every sibling, divided by N. In Shared mode this is where the recurrent state (and, in the window cases, the window ring) is copied. |
 | steady advance | Time of the remaining one-token advances divided by N×(T-1); `n/a` when T=1. |
 | KEEP | Time of the KEEP calls divided by N/2. |
 | DISCARD | Time of the DISCARD calls divided by the number of discards. The synchronous runtime frees a discarded branch's storage inside the DISCARD call, so logical discard and physical reclaim happen together; there is no separate reclaim latency to report. |
@@ -31,7 +33,7 @@ Reported for each mode:
 | prefix build | Time of step 1. |
 | total | Sum of all phase times above, steps 1 to 5. |
 | total S/E | Median Shared total divided by median EagerCopy total. |
-| peak live bytes | Largest `live_attention_bytes + live_recurrent_bytes` from `Runtime::memory_stats()`, sampled after steps 1, 2, the first advances and step 3. Pages count at full capacity. The benchmark runs with the sliding window off (`window_tokens` 0), so there are no window bytes; `live_window_bytes` is not part of this column. |
+| peak live bytes | Largest `live_attention_bytes + live_recurrent_bytes` from `Runtime::memory_stats()`, sampled after steps 1, 2, the first advances and step 3. Pages count at full capacity. The main grid runs with the sliding window off (`window_tokens` 0). `live_window_bytes` is never part of this column; the window cases report it in columns of their own. |
 | fork / KEEP / mutation copied | Change in `fork_copied_bytes`, `keep_copied_bytes` and `mutation_copied_bytes` from the end of step 1 to the end of step 5. |
 
 Method:
@@ -62,6 +64,47 @@ Every P in the grid fills whole pages, so a sibling's first advance allocates a
 new page instead of copying a shared partially filled tail page. Tail
 copy-on-write is exercised by the `--quick` grid (P = 70) but not timed here.
 
+### Sliding-window cases
+
+A second grid runs the same workload, in both modes and with the same method
+and checks, with `Config::window_tokens` (W) set. Each window size has a
+window-off row with every other parameter equal, measured in the same run:
+
+Grid: P = 4096, N ∈ {4, 64}, T = 64, `attention_page_tokens` 16,
+`recurrent_width` 4, W ∈ {0 (off), 256, 4096, 65536}; 8 cases.
+
+With the window on, every state holds a ring of W × 8 bytes. In Shared mode
+`fork` shares the ring and a sibling's first advance copies all of it; in
+EagerCopy mode `fork` and KEEP copy it, and an advance on a ring the branch
+holds alone stages its new entries without copying the ring. Every token and
+every logits computation also runs a convolution over the newest
+`min(p + 1, W)` entries ([details](REFERENCE.md#sliding-window)), so steady
+advance and prefix build cost depend on how full the ring is, not only on W.
+
+P is fixed at 4096 because the prefix build runs that convolution for each
+of its P tokens, visiting about P × min(P, W) / 2 entries in all; P = W =
+65536 would visit 256 times as many as P = W = 4096, which took about 28.5 ms
+per run here. At W = 65536 the ring is therefore partly filled: at most
+4096 + 64 of its 65536 entries are written, while all 512 KiB of it is
+allocated, copied and counted.
+
+The window tables have the columns above plus:
+
+| Column | Meaning |
+|---|---|
+| W | `window_tokens`; 0 is the window-off row. |
+| steady W/off | Median steady advance divided by the median steady advance of the window-off row with the same N and mode. |
+| window bytes after fork | `live_window_bytes` after step 2, before any sibling has advanced. |
+| window bytes after first advance | `live_window_bytes` after every sibling's first one-token advance. |
+
+The fork, KEEP and mutation copied columns include ring copies. In addition
+to the checks above, every window run must report exactly one ring per
+distinct state: W × 8 bytes after the forks in Shared mode, (N + 1) × W × 8
+bytes in EagerCopy mode, (N + 1) × W × 8 bytes after the first advances in
+both modes, and no window buffer after step 5. The `--quick` grid includes
+three small window cases (W = 16 with P = 70, so the ring wraps, its
+window-off twin, and W = 64 with P = 32).
+
 ## What is not measured
 
 - Any real model, GPU, device memory, or serving engine. The toy model's
@@ -71,8 +114,12 @@ copy-on-write is exercised by the `--quick` grid (P = 70) but not timed here.
   with an existing backend's sharing that a full study would need was not done.
 - Concurrency, cancellation, asynchronous reclaim, replay, or branch depth
   beyond one level.
-- The sliding-window component: every case runs with `window_tokens` 0, and
-  there are no window rows.
+- The sliding window beyond the small window grid: no full ring at
+  W = 65536, no other P, T, page size or recurrent width with the window on,
+  and no `sample_and_advance` with the window on. The staging overlay an
+  advance uses on an unshared ring is transient and not counted in any byte
+  column. The window exists only in the toy model; the llama.cpp backend has
+  no window and none of these rows apply to it.
 - `sample_and_advance` end to end. Only the sampling kernel on its own was
   timed (see [sampling kernel timing](#sampling-kernel-timing)); the
   llama.cpp generation timing is on [the llama.cpp page](LLAMA_CPP.md#generation-timing).
@@ -109,15 +156,24 @@ mkdir -p benchmarks/results
 ./build/branchforge_benchmark --csv benchmarks/results/run.csv | tee benchmarks/results/run.txt
 ```
 
-Options: `--quick` (three tiny cases, 3 repetitions), `--reps N`, `--csv FILE`.
+This runs the main grid and then the window grid. Options: `--quick` (three
+tiny cases and three tiny window cases, 3 repetitions), `--window-only` (only
+the window grid), `--reps N`, `--csv FILE`, and `--markdown FILE` (the run's
+header and the window tables in the Markdown form used below; see
+[regenerating the window results](#regenerating-the-window-results)). The
+CSV has one row per case and mode for both grids; its last three columns
+(`window_tokens`, `window_bytes_after_fork`,
+`window_bytes_after_first_advance`) were added with the window grid.
 The program prints the compiler and build type and warns when the build is not
 optimized, has assertions enabled, or uses sanitizers. `benchmarks/results/` is
 ignored by Git; raw result files are not committed.
 
 `BRANCHFORGE_BUILD_BENCHMARKS` (default `ON`) controls whether the executable
 is built. It is never installed. With `BUILD_TESTING` on, CTest runs
-`branchforge_benchmark --quick` as `branchforge_benchmark_smoke`; that test
-checks only that the run completes and that both modes agree, never timing.
+`branchforge_benchmark --quick` as `branchforge_benchmark_smoke` and
+`branchforge_benchmark --quick --window-only --reps 1` with `--csv` and
+`--markdown` as `branchforge_benchmark_window_smoke`; these tests check only
+that the run completes and that every check passes, never timing.
 
 ## Results
 
@@ -451,6 +507,158 @@ Since the recorded run, an advance grows the page table geometrically
 instead; the benchmark has not been rerun on that code, so the figures above
 describe the recorded commit only.
 
+## Sliding-window results
+
+**Provisional.** This run was made while other builds were running on the
+same machine (load average about 4 to 5 on 10 cores), on battery. The figures
+are expected to be replaced by a run on an otherwise idle machine; see
+[regenerating the window results](#regenerating-the-window-results). It is a
+separate run from the main grid above, on a later commit, and does not
+replace any of the main grid's figures.
+
+| Item | Value |
+|---|---|
+| Date | 2026-12-03 |
+| Machine | Apple M2 Pro (6 performance + 4 efficiency cores), 16 GB memory |
+| OS | macOS 26.3.1 (build 25D2128) |
+| Power | Running on battery (100 %, discharging); load average about 4.1 to 5.1 from other builds running at the same time |
+| Compiler | Apple clang version 17.0.0 (clang-1700.0.13.3), arm64-apple-darwin25.3.0 |
+| CMake | 4.5.1 |
+| Build | `-DCMAKE_BUILD_TYPE=Release` (`-O3 -DNDEBUG`) with `-isystem <SDK>/usr/include/c++/v1 -Wall -Wextra -Wpedantic -Werror -Wmissing-field-initializers -Wmissing-designated-field-initializers` |
+| Source | commit `fa57e48` (the commit that adds the window cases; later commits change documentation only) |
+| Command | `./build/branchforge_benchmark --window-only --csv benchmarks/results/window.csv --markdown benchmarks/results/window.md` |
+| Repetitions | 1 warmup + 15 measured runs per mode per case, 8 cases |
+| Run time | 12.6 s wall time for the window grid alone; 89 to 93 s for a default run of both grids on the same loaded machine |
+
+Everything between the markers below was written by `--markdown` and pasted
+unchanged by `scripts/update_window_results.py`.
+
+<!-- window-results:begin -->
+Header printed by the run:
+
+```text
+branchforge_benchmark 0.5.0
+compiler: clang 17.0.0 (clang-1700.0.13.3)
+build type: Release (optimized=yes, NDEBUG=yes, sanitizers=no)
+mode: full, window cases only
+window cases: 8, same workload with window_tokens W set, 1 warmup run per mode per case, 15 measured repetitions per mode, modes interleaved
+model: deterministic toy backend, vocabulary 32; single thread; std::chrono::steady_clock
+workload: prefix of P tokens -> fork N siblings -> advance each by T tokens, one token per call -> KEEP first N/2, DISCARD the rest -> release all
+cells: median [p10-p90] over repetitions; per-op values are phase time / operations in the phase
+discard: logical discard and physical free happen in the same synchronous call, so one number covers both
+bytes: live = attention pages + recurrent buffers at phase boundaries; copied = memory_stats() deltas after the prefix is built
+window bytes: live_window_bytes after all N forks and after all N first advances; copied counters include window rings
+...
+window check: the same cross-mode check, plus live window bytes of one ring per distinct state, held for all 8 window cases
+```
+
+All latency cells are median [p10-p90] over 15 repetitions.
+
+#### Window rows: recurrent_width 4, attention_page_tokens 16
+
+| P | N | T | W | mode | fork µs/op | first advance µs/op | steady advance µs/token | KEEP µs/op | DISCARD µs/op | release µs | prefix build ms | total ms | total S/E | steady W/off |
+|---:|---:|---:|---:|---|---|---|---|---|---|---|---|---|---:|---:|
+| 4096 | 4 | 64 | 0 | eager | 25.4 [25.1-26.0] | 0.635 [0.619-0.698] | 0.221 [0.220-0.223] | 49.9 [49.5-50.4] | 22.3 [22.2-22.5] | 63.7 [63.3-64.9] | 0.137 [0.135-0.140] | 0.505 [0.502-0.508] |  |  |
+| 4096 | 4 | 64 | 0 | shared | 0.729 [0.681-0.750] | 0.625 [0.608-0.710] | 0.222 [0.220-0.227] | 0.146 [0.146-0.179] | 0.875 [0.834-0.908] | 22.1 [21.9-22.3] | 0.0883 [0.0864-0.0956] | 0.174 [0.172-0.182] | 0.34 |  |
+| 4096 | 4 | 64 | 256 | eager | 25.8 [25.5-27.1] | 2.54 [2.46-3.04] | 1.99 [1.98-2.14] | 51.5 [51.1-60.0] | 22.8 [22.5-23.2] | 65.0 [63.8-66.3] | 3.57 [3.56-3.69] | 4.41 [4.38-4.56] |  | 8.99 |
+| 4096 | 4 | 64 | 256 | shared | 0.844 [0.769-1.339] | 2.78 [2.61-4.13] | 1.99 [1.98-2.33] | 0.208 [0.154-0.454] | 1.17 [1.05-1.58] | 23.5 [22.5-25.6] | 3.53 [3.51-3.69] | 4.12 [4.05-4.34] | 0.93 | 8.98 |
+| 4096 | 4 | 64 | 4096 | eager | 28.2 [27.1-30.7] | 28.8 [28.6-29.8] | 28.1 [27.8-28.9] | 55.5 [53.5-59.0] | 23.1 [22.7-24.5] | 66.0 [64.0-69.0] | 28.7 [28.3-29.8] | 36.2 [35.9-37.4] |  | 127.12 |
+| 4096 | 4 | 64 | 4096 | shared | 1.02 [0.91-1.13] | 30.2 [29.4-31.2] | 27.9 [27.7-28.3] | 0.292 [0.217-0.542] | 1.40 [1.32-1.80] | 24.3 [23.7-25.9] | 28.5 [28.3-29.4] | 35.7 [35.4-36.7] | 0.99 | 125.65 |
+| 4096 | 4 | 64 | 65536 | eager | 39.1 [38.3-44.6] | 28.8 [28.6-30.0] | 28.1 [28.0-28.6] | 69.3 [66.6-75.8] | 23.6 [23.2-24.6] | 67.1 [66.6-69.2] | 28.7 [28.5-28.9] | 36.3 [36.1-36.6] |  | 126.80 |
+| 4096 | 4 | 64 | 65536 | shared | 1.00 [0.90-1.23] | 41.9 [40.8-45.1] | 28.1 [28.0-28.7] | 0.333 [0.225-0.604] | 1.98 [1.79-2.71] | 26.0 [24.9-28.5] | 28.4 [28.3-28.7] | 35.7 [35.6-36.2] | 0.99 | 126.61 |
+| 4096 | 64 | 64 | 0 | eager | 30.7 [30.2-31.7] | 0.608 [0.591-0.988] | 0.221 [0.219-0.226] | 52.4 [51.4-56.3] | 23.1 [22.9-24.1] | 767 [756-835] | 0.137 [0.134-0.144] | 6.26 [6.15-6.42] |  |  |
+| 4096 | 64 | 64 | 0 | shared | 0.792 [0.777-0.837] | 0.639 [0.614-0.712] | 0.220 [0.218-0.223] | 0.121 [0.120-0.127] | 0.876 [0.860-0.908] | 47.2 [46.7-49.5] | 0.0915 [0.0886-0.0974] | 1.15 [1.14-1.17] | 0.18 |  |
+| 4096 | 64 | 64 | 256 | eager | 31.2 [30.7-33.3] | 2.44 [2.36-2.58] | 1.99 [1.97-2.01] | 53.6 [52.6-62.6] | 23.7 [23.1-28.5] | 770 [760-800] | 3.62 [3.58-3.69] | 17.2 [16.9-17.6] |  | 9.02 |
+| 4096 | 64 | 64 | 256 | shared | 0.811 [0.785-0.884] | 2.62 [2.54-3.03] | 2.00 [1.98-2.04] | 0.143 [0.123-0.164] | 1.18 [1.01-1.34] | 55.1 [51.8-63.3] | 3.54 [3.52-3.59] | 12.0 [11.8-12.1] | 0.70 | 9.09 |
+| 4096 | 64 | 64 | 4096 | eager | 32.9 [32.2-33.9] | 28.6 [28.4-29.1] | 28.1 [28.0-28.2] | 57.4 [56.1-60.9] | 23.7 [23.4-26.5] | 770 [759-789] | 28.5 [28.3-28.8] | 149 [148-149] |  | 127.31 |
+| 4096 | 64 | 64 | 4096 | shared | 0.905 [0.866-1.022] | 29.6 [29.3-31.3] | 28.1 [27.9-28.3] | 0.163 [0.155-0.172] | 1.32 [1.29-1.41] | 60.7 [59.2-64.8] | 28.4 [28.3-28.6] | 144 [143-144] | 0.97 | 127.88 |
+| 4096 | 64 | 64 | 65536 | eager | 44.5 [42.2-52.0] | 29.0 [28.6-30.1] | 28.4 [28.3-28.7] | 72.2 [69.7-83.6] | 24.3 [23.9-25.7] | 788 [780-819] | 28.7 [28.5-28.8] | 152 [151-153] |  | 128.75 |
+| 4096 | 64 | 64 | 65536 | shared | 0.865 [0.827-0.944] | 40.8 [39.9-53.7] | 28.3 [28.2-28.7] | 0.167 [0.161-0.173] | 1.91 [1.83-2.09] | 78.2 [76.3-82.6] | 28.4 [28.3-28.5] | 145 [145-148] | 0.96 | 128.78 |
+
+| P | N | T | W | mode | peak live bytes | window bytes after fork | window bytes after first advance | fork copied | KEEP copied | mutation copied |
+|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|
+| 4096 | 4 | 64 | 0 | eager | 83104 | 0 | 0 | 65664 | 33344 | 0 |
+| 4096 | 4 | 64 | 0 | shared | 17568 | 0 | 0 | 0 | 0 | 128 |
+| 4096 | 4 | 64 | 256 | eager | 83104 | 10240 | 10240 | 73856 | 37440 | 0 |
+| 4096 | 4 | 64 | 256 | shared | 17568 | 2048 | 10240 | 0 | 0 | 8320 |
+| 4096 | 4 | 64 | 4096 | eager | 83104 | 163840 | 163840 | 196736 | 98880 | 0 |
+| 4096 | 4 | 64 | 4096 | shared | 17568 | 32768 | 163840 | 0 | 0 | 131200 |
+| 4096 | 4 | 64 | 65536 | eager | 83104 | 2621440 | 2621440 | 2162816 | 1081920 | 0 |
+| 4096 | 4 | 64 | 65536 | shared | 17568 | 524288 | 2621440 | 0 | 0 | 2097280 |
+| 4096 | 64 | 64 | 0 | eager | 1083424 | 0 | 0 | 1050624 | 533504 | 0 |
+| 4096 | 64 | 64 | 0 | shared | 34848 | 0 | 0 | 0 | 0 | 2048 |
+| 4096 | 64 | 64 | 256 | eager | 1083424 | 133120 | 133120 | 1181696 | 599040 | 0 |
+| 4096 | 64 | 64 | 256 | shared | 34848 | 2048 | 133120 | 0 | 0 | 133120 |
+| 4096 | 64 | 64 | 4096 | eager | 1083424 | 2129920 | 2129920 | 3147776 | 1582080 | 0 |
+| 4096 | 64 | 64 | 4096 | shared | 34848 | 32768 | 2129920 | 0 | 0 | 2099200 |
+| 4096 | 64 | 64 | 65536 | eager | 1083424 | 34078720 | 34078720 | 34605056 | 17310720 | 0 |
+| 4096 | 64 | 64 | 65536 | shared | 34848 | 524288 | 34078720 | 0 | 0 | 33556480 |
+<!-- window-results:end -->
+
+### Regenerating the window results
+
+From the repository root, after building as in [reproduce](#reproduce):
+
+```sh
+mkdir -p benchmarks/results
+./build/branchforge_benchmark --window-only \
+  --csv benchmarks/results/window.csv \
+  --markdown benchmarks/results/window.md | tee benchmarks/results/window.txt
+python3 scripts/update_window_results.py benchmarks/results/window.md
+```
+
+The script replaces only the text between the two markers. The environment
+table above, the run-to-run paragraph and the figures quoted in the reading
+below are edited by hand.
+
+### Window run-to-run variation
+
+The window grid was run twice back to back with the same binary; the tables
+are from the first run. Comparing the 128 median latency cells of the two
+runs: the median change was 1.0 %, 90 % of cells changed by at most 6.2 %,
+and the totals changed by a median of 0.7 % (at most 7.0 %). The largest
+change was a Shared KEEP median (0.146 to 0.188 µs at N=4, W=0). Byte counts
+were identical in both runs. Each statement in the reading below holds for
+both runs.
+
+### Reading the window numbers
+
+These describe this run on this machine only, on the toy backend.
+
+- **Shared fork** measured 0.7 to 1.1 µs per fork at every W, W = 0
+  included: the ring is shared, not copied. **EagerCopy fork** copies the
+  ring for every sibling and rose from 25.4 µs at W = 0 to 39.1 µs at
+  W = 65536 for N=4 (30.7 to 44.5 µs for N=64).
+- **First advance**: in Shared mode this is where each sibling copies the
+  ring (mutation copied grows by N × W × 8 bytes). At W = 65536 it measured
+  41.9 µs (N=4) and 40.8 µs (N=64) against 28.8 and 29.0 µs in EagerCopy
+  mode, where an advance on a ring the branch holds alone does not copy it
+  (mutation copied 0). At W = 256 and 4096 the Shared first advance was
+  within 10 % of EagerCopy's.
+- **Steady advance** with the window on was about 9× the window-off figure
+  at W = 256 (steady W/off 8.75 to 9.09 over both runs) and 124× to 138× at
+  W = 4096 and W = 65536 (125.65 to 128.78 in the recorded run). W = 65536
+  is no higher than W = 4096 here because at P=4096, T=64 the convolution
+  covers at most 4160 entries either way; this grid does not measure a full
+  65536-entry ring. Shared and EagerCopy steady advance
+  agree within 1 % in the recorded run and within 6 % in the second.
+- **Prefix build** rose from about 0.1 ms with the window off to about 3.6 ms
+  at W = 256 and 28.4 to 29.8 ms at W = 4096 and 65536.
+- **Total S/E** was 0.34 (N=4) and 0.18 (N=64) with the window off, 0.93 and
+  0.70 at W = 256, and 0.96 to 0.99 at W = 4096 and 65536 (second run: 0.35,
+  0.18, 0.92, 0.69 and 0.96 to 1.00).
+- **Window bytes**: after the forks, Shared mode holds one ring (W × 8 bytes)
+  and EagerCopy mode N + 1 rings; after every sibling's first advance both
+  modes hold N + 1 rings. At N=64, W = 65536 that is 524288 bytes against
+  34078720 bytes (65 rings of 512 KiB) after the forks, and 34078720 bytes in
+  both modes after the first advances.
+- **EagerCopy KEEP** copies the ring too: 49.9 to 69.3 µs per KEEP from W = 0
+  to W = 65536 at N=4. Shared KEEP stayed between 0.11 and 0.36 µs; the
+  differences between those sub-microsecond medians are treated as
+  unresolved.
+- **Peak live bytes** do not change with W because the column excludes
+  window bytes by definition.
+
 ## Sampling kernel timing
 
 This is a separate measurement, not part of `branchforge_benchmark` and not
@@ -494,3 +702,9 @@ the model computation or the rest of `sample_and_advance`.
   variation).
 - No zero-copy or constant-time claim is made for any operation, and no
   performance benefit is claimed for real inference.
+- The sliding-window figures are provisional: two back-to-back runs, made
+  while other builds loaded the machine, of which the tables show the first. They cover one prefix length (P = 4096), one
+  page size, one recurrent width and T = 64, and no full ring at W = 65536.
+  The window and its convolution are part of the toy model only; they say
+  nothing about the attention window of any real model, and the llama.cpp
+  backend has no window.

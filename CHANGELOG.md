@@ -7,6 +7,18 @@ package accepts only requests for the same major and minor version.
 
 ## [Unreleased]
 
+### Added
+
+- Sliding-window cases in `branchforge_benchmark`: the same workload at
+  P=4096 with `window_tokens` 0, 256, 4096 and 65536, reporting fork, first
+  advance and steady advance cost, the steady advance ratio against the
+  window-off case, and live window bytes after the forks and after the first
+  advances. Each run checks the window byte accounting. New options
+  `--window-only` and `--markdown FILE`, a second CTest smoke test, and
+  `scripts/update_window_results.py` to put a new run into
+  `docs/BENCHMARKS.md`. The CSV output gains three trailing columns. One
+  provisional run on the toy backend is recorded in `docs/BENCHMARKS.md`.
+
 ### Changed
 
 - CI: `actions/checkout` 4.2.2 to 7.0.1, `actions/upload-artifact` 4.6.2 to
