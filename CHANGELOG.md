@@ -7,6 +7,57 @@ package accepts only requests for the same major and minor version.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-03
+
+Asynchronous sampling and a faster sampling kernel. Source written for 0.4.x
+compiles unchanged, but the private state type behind `Operation` changed, so
+code built against 0.4.x must be rebuilt, and `find_package` requests must
+ask for `0.5`.
+
+### Added
+
+- `Runtime::sample_and_advance_async(branch, SamplingConfig)` and the
+  move-only `SampleOperation` handle (`status()`, `cancel()`, `wait()`
+  returning `Result<SampleResult>`). The generation runs on the runtime's
+  worker threads and, on success, gives exactly the result, state, sampling
+  stream and storage accounting of the synchronous call. The configuration
+  is copied at submission, and every check up to `PositionLimit` is returned
+  by the call itself. Cancellation is checked before the generation starts
+  and after each sampled token is fed, on the reference model and on the
+  llama.cpp backend; a cancelled or failed generation leaves the branch, its
+  sampling stream and the live `memory_stats()` figures unchanged, so a
+  retry samples the same tokens. There is no way to stop a generation and
+  keep the tokens fed so far. Dropping the handle does not cancel the
+  generation.
+- `TestHooks` pause points also stop asynchronous generations.
+
+### Changed
+
+- Top-p no longer sorts every candidate: the cut is found with a histogram
+  of the ranking, and top-k up to 4096 uses a bounded heap. The kept set and
+  the chosen token are the same as in 0.4.x for every input the tests
+  compare; the 0.4.0 kernel is kept in the tests as the reference. In one
+  run on an Apple M2 Pro the time per sampled token at a 131k vocabulary
+  fell from 12.2 ms to 1.68 ms for top-p 0.9 and from 1.16 ms to 0.33 ms
+  for top-k 40; sampling without filters is only slightly faster. See
+  `docs/BENCHMARKS.md` for the table and its limits. One call reuses its
+  working memory for every token: at most 12 bytes per vocabulary entry
+  plus 96 KiB.
+- `Operation`'s private state type is now shared with `SampleOperation`.
+  The nested `Operation::State` name, which no caller could use, is gone.
+- Tests: `branchforge_async_sampling_tests` (matching the synchronous call,
+  cancellation at every check, failures while generating, queueing with
+  advances, runtime destruction and moves, and a compile check that 0.4.0
+  handle code still builds), `branchforge_sampler_differential_tests`
+  against the frozen 0.4.0 kernel, asynchronous generation on the llama.cpp
+  backend with the generated model, and allocation-failure sweeps of the new
+  call. The asynchronous sampling tests also run in the ThreadSanitizer job.
+  Tests that use pause points now have a timeout, so a missing cancellation
+  check fails instead of hanging.
+- `docs/LLAMA_CPP.md` states that a generation, synchronous or asynchronous,
+  holds the runtime's engine lock from start to end, and which calls wait
+  for it.
+
 ## [0.4.1] - 2026-12-02
 
 Bug fixes. No new public names and no struct layout change, so code built
@@ -207,7 +258,8 @@ cancellation.
   runs it with `--quick` as a smoke test. Method, one recorded run and its
   limits are in `docs/BENCHMARKS.md`.
 
-[Unreleased]: https://github.com/kernelworks-com/branchforge/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/kernelworks-com/branchforge/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/kernelworks-com/branchforge/releases/tag/v0.5.0
 [0.4.1]: https://github.com/kernelworks-com/branchforge/releases/tag/v0.4.1
 [0.4.0]: https://github.com/kernelworks-com/branchforge/releases/tag/v0.4.0
 [0.3.0]: https://github.com/kernelworks-com/branchforge/releases/tag/v0.3.0
