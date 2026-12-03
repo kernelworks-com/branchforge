@@ -372,7 +372,8 @@ value is rejected with `InvalidArgument` by `Runtime::create`, and the
 - A convolution over the newest `min(p + 1, W)` entries, weighted by
   recency so that their order matters, feeds both the recurrent update and
   the logits. Its cost grows with W for every token and every logits
-  computation; it has not been benchmarked.
+  computation; the [CPU benchmark](BENCHMARKS.md#sliding-window-cases)
+  measures it on the toy backend.
 - `StateView::window_state` lists the newest `min(position, W)` entries,
   oldest first. It is empty when the window is off and on a model backend.
 

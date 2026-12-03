@@ -159,9 +159,15 @@ if(BRANCHFORGE_BUILD_BENCHMARKS)
     target_compile_options(branchforge_benchmark PRIVATE /W4)
   endif()
   if(BUILD_TESTING)
-    # Smoke test only: checks that the run completes and that both storage
-    # modes give identical results. No timing is checked.
+    # Smoke test only: checks that the run completes, with and without the
+    # sliding window, and that both storage modes give identical results. No
+    # timing is checked.
     add_test(NAME branchforge_benchmark_smoke COMMAND branchforge_benchmark --quick)
+    # Also runs the --window-only, --csv and --markdown paths.
+    add_test(NAME branchforge_benchmark_window_smoke
+      COMMAND branchforge_benchmark --quick --window-only --reps 1
+        --csv ${CMAKE_CURRENT_BINARY_DIR}/benchmark_window_smoke.csv
+        --markdown ${CMAKE_CURRENT_BINARY_DIR}/benchmark_window_smoke.md)
   endif()
 endif()
 
