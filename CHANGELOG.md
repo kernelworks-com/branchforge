@@ -7,6 +7,12 @@ package accepts only requests for the same major and minor version.
 
 ## [Unreleased]
 
+### Changed
+
+- CI: `actions/checkout` 4.2.2 to 7.0.1, `actions/upload-artifact` 4.6.2 to
+  7.0.2 and `actions/download-artifact` 4.3.0 to 8.0.2, all of which run on
+  Node.js 24. They stay pinned to commit hashes.
+
 ## [0.5.0] - 2026-12-03
 
 Asynchronous sampling and a faster sampling kernel. Source written for 0.4.x
