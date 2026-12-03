@@ -17,7 +17,7 @@ package accepts only requests for the same major and minor version.
   `--window-only` and `--markdown FILE`, a second CTest smoke test, and
   `scripts/update_window_results.py` to put a new run into
   `docs/BENCHMARKS.md`. The CSV output gains three trailing columns. One
-  provisional run on the toy backend is recorded in `docs/BENCHMARKS.md`.
+  run on the toy backend is recorded in `docs/BENCHMARKS.md`.
 
 ### Changed
 

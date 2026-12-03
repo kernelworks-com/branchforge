@@ -509,11 +509,7 @@ describe the recorded commit only.
 
 ## Sliding-window results
 
-**Provisional.** This run was made while other builds were running on the
-same machine (load average about 4 to 5 on 10 cores), on battery. The figures
-are expected to be replaced by a run on an otherwise idle machine; see
-[regenerating the window results](#regenerating-the-window-results). It is a
-separate run from the main grid above, on a later commit, and does not
+A separate run from the main grid above, on a later commit; it does not
 replace any of the main grid's figures.
 
 | Item | Value |
@@ -521,14 +517,14 @@ replace any of the main grid's figures.
 | Date | 2026-12-03 |
 | Machine | Apple M2 Pro (6 performance + 4 efficiency cores), 16 GB memory |
 | OS | macOS 26.3.1 (build 25D2128) |
-| Power | Running on battery (100 %, discharging); load average about 4.1 to 5.1 from other builds running at the same time |
+| Power | Running on battery (93 %, discharging); no other builds running, one-minute load average 2.2 to 2.5 |
 | Compiler | Apple clang version 17.0.0 (clang-1700.0.13.3), arm64-apple-darwin25.3.0 |
 | CMake | 4.5.1 |
 | Build | `-DCMAKE_BUILD_TYPE=Release` (`-O3 -DNDEBUG`) with `-isystem <SDK>/usr/include/c++/v1 -Wall -Wextra -Wpedantic -Werror -Wmissing-field-initializers -Wmissing-designated-field-initializers` |
-| Source | commit `fa57e48` (the commit that adds the window cases; later commits change documentation only) |
+| Source | commit `f3d6c6d` (the commit that adds the window cases; later commits change documentation only) |
 | Command | `./build/branchforge_benchmark --window-only --csv benchmarks/results/window.csv --markdown benchmarks/results/window.md` |
 | Repetitions | 1 warmup + 15 measured runs per mode per case, 8 cases |
-| Run time | 12.6 s wall time for the window grid alone; 89 to 93 s for a default run of both grids on the same loaded machine |
+| Run time | 12.7 s wall time for the window grid alone |
 
 Everything between the markers below was written by `--markdown` and pasted
 unchanged by `scripts/update_window_results.py`.
@@ -558,22 +554,22 @@ All latency cells are median [p10-p90] over 15 repetitions.
 
 | P | N | T | W | mode | fork µs/op | first advance µs/op | steady advance µs/token | KEEP µs/op | DISCARD µs/op | release µs | prefix build ms | total ms | total S/E | steady W/off |
 |---:|---:|---:|---:|---|---|---|---|---|---|---|---|---|---:|---:|
-| 4096 | 4 | 64 | 0 | eager | 25.4 [25.1-26.0] | 0.635 [0.619-0.698] | 0.221 [0.220-0.223] | 49.9 [49.5-50.4] | 22.3 [22.2-22.5] | 63.7 [63.3-64.9] | 0.137 [0.135-0.140] | 0.505 [0.502-0.508] |  |  |
-| 4096 | 4 | 64 | 0 | shared | 0.729 [0.681-0.750] | 0.625 [0.608-0.710] | 0.222 [0.220-0.227] | 0.146 [0.146-0.179] | 0.875 [0.834-0.908] | 22.1 [21.9-22.3] | 0.0883 [0.0864-0.0956] | 0.174 [0.172-0.182] | 0.34 |  |
-| 4096 | 4 | 64 | 256 | eager | 25.8 [25.5-27.1] | 2.54 [2.46-3.04] | 1.99 [1.98-2.14] | 51.5 [51.1-60.0] | 22.8 [22.5-23.2] | 65.0 [63.8-66.3] | 3.57 [3.56-3.69] | 4.41 [4.38-4.56] |  | 8.99 |
-| 4096 | 4 | 64 | 256 | shared | 0.844 [0.769-1.339] | 2.78 [2.61-4.13] | 1.99 [1.98-2.33] | 0.208 [0.154-0.454] | 1.17 [1.05-1.58] | 23.5 [22.5-25.6] | 3.53 [3.51-3.69] | 4.12 [4.05-4.34] | 0.93 | 8.98 |
-| 4096 | 4 | 64 | 4096 | eager | 28.2 [27.1-30.7] | 28.8 [28.6-29.8] | 28.1 [27.8-28.9] | 55.5 [53.5-59.0] | 23.1 [22.7-24.5] | 66.0 [64.0-69.0] | 28.7 [28.3-29.8] | 36.2 [35.9-37.4] |  | 127.12 |
-| 4096 | 4 | 64 | 4096 | shared | 1.02 [0.91-1.13] | 30.2 [29.4-31.2] | 27.9 [27.7-28.3] | 0.292 [0.217-0.542] | 1.40 [1.32-1.80] | 24.3 [23.7-25.9] | 28.5 [28.3-29.4] | 35.7 [35.4-36.7] | 0.99 | 125.65 |
-| 4096 | 4 | 64 | 65536 | eager | 39.1 [38.3-44.6] | 28.8 [28.6-30.0] | 28.1 [28.0-28.6] | 69.3 [66.6-75.8] | 23.6 [23.2-24.6] | 67.1 [66.6-69.2] | 28.7 [28.5-28.9] | 36.3 [36.1-36.6] |  | 126.80 |
-| 4096 | 4 | 64 | 65536 | shared | 1.00 [0.90-1.23] | 41.9 [40.8-45.1] | 28.1 [28.0-28.7] | 0.333 [0.225-0.604] | 1.98 [1.79-2.71] | 26.0 [24.9-28.5] | 28.4 [28.3-28.7] | 35.7 [35.6-36.2] | 0.99 | 126.61 |
-| 4096 | 64 | 64 | 0 | eager | 30.7 [30.2-31.7] | 0.608 [0.591-0.988] | 0.221 [0.219-0.226] | 52.4 [51.4-56.3] | 23.1 [22.9-24.1] | 767 [756-835] | 0.137 [0.134-0.144] | 6.26 [6.15-6.42] |  |  |
-| 4096 | 64 | 64 | 0 | shared | 0.792 [0.777-0.837] | 0.639 [0.614-0.712] | 0.220 [0.218-0.223] | 0.121 [0.120-0.127] | 0.876 [0.860-0.908] | 47.2 [46.7-49.5] | 0.0915 [0.0886-0.0974] | 1.15 [1.14-1.17] | 0.18 |  |
-| 4096 | 64 | 64 | 256 | eager | 31.2 [30.7-33.3] | 2.44 [2.36-2.58] | 1.99 [1.97-2.01] | 53.6 [52.6-62.6] | 23.7 [23.1-28.5] | 770 [760-800] | 3.62 [3.58-3.69] | 17.2 [16.9-17.6] |  | 9.02 |
-| 4096 | 64 | 64 | 256 | shared | 0.811 [0.785-0.884] | 2.62 [2.54-3.03] | 2.00 [1.98-2.04] | 0.143 [0.123-0.164] | 1.18 [1.01-1.34] | 55.1 [51.8-63.3] | 3.54 [3.52-3.59] | 12.0 [11.8-12.1] | 0.70 | 9.09 |
-| 4096 | 64 | 64 | 4096 | eager | 32.9 [32.2-33.9] | 28.6 [28.4-29.1] | 28.1 [28.0-28.2] | 57.4 [56.1-60.9] | 23.7 [23.4-26.5] | 770 [759-789] | 28.5 [28.3-28.8] | 149 [148-149] |  | 127.31 |
-| 4096 | 64 | 64 | 4096 | shared | 0.905 [0.866-1.022] | 29.6 [29.3-31.3] | 28.1 [27.9-28.3] | 0.163 [0.155-0.172] | 1.32 [1.29-1.41] | 60.7 [59.2-64.8] | 28.4 [28.3-28.6] | 144 [143-144] | 0.97 | 127.88 |
-| 4096 | 64 | 64 | 65536 | eager | 44.5 [42.2-52.0] | 29.0 [28.6-30.1] | 28.4 [28.3-28.7] | 72.2 [69.7-83.6] | 24.3 [23.9-25.7] | 788 [780-819] | 28.7 [28.5-28.8] | 152 [151-153] |  | 128.75 |
-| 4096 | 64 | 64 | 65536 | shared | 0.865 [0.827-0.944] | 40.8 [39.9-53.7] | 28.3 [28.2-28.7] | 0.167 [0.161-0.173] | 1.91 [1.83-2.09] | 78.2 [76.3-82.6] | 28.4 [28.3-28.5] | 145 [145-148] | 0.96 | 128.78 |
+| 4096 | 4 | 64 | 0 | eager | 25.6 [25.3-28.2] | 0.625 [0.608-0.646] | 0.221 [0.220-0.222] | 49.9 [49.6-53.4] | 22.3 [22.0-22.6] | 63.2 [62.8-67.8] | 0.137 [0.134-0.142] | 0.509 [0.504-0.532] |  |  |
+| 4096 | 4 | 64 | 0 | shared | 0.771 [0.754-0.777] | 0.635 [0.615-0.746] | 0.221 [0.220-0.226] | 0.167 [0.146-0.188] | 0.896 [0.875-0.971] | 21.9 [21.7-22.3] | 0.0882 [0.0865-0.1043] | 0.173 [0.172-0.190] | 0.34 |  |
+| 4096 | 4 | 64 | 256 | eager | 26.0 [25.6-26.9] | 2.42 [2.39-2.64] | 1.98 [1.96-2.03] | 50.8 [50.0-53.4] | 22.4 [22.2-22.8] | 63.9 [63.1-64.6] | 3.60 [3.58-3.65] | 4.43 [4.40-4.49] |  | 8.96 |
+| 4096 | 4 | 64 | 256 | shared | 0.823 [0.790-0.950] | 2.55 [2.49-2.73] | 1.97 [1.96-2.03] | 0.167 [0.146-0.229] | 1.04 [0.97-1.08] | 22.4 [21.9-22.8] | 3.57 [3.55-3.60] | 4.10 [4.08-4.14] | 0.93 | 8.94 |
+| 4096 | 4 | 64 | 4096 | eager | 27.6 [27.0-31.8] | 28.1 [28.0-29.1] | 28.2 [27.8-28.6] | 52.6 [51.5-67.1] | 22.5 [22.3-24.7] | 63.8 [63.3-117.1] | 28.7 [28.6-28.9] | 36.3 [36.1-36.7] |  | 127.28 |
+| 4096 | 4 | 64 | 4096 | shared | 1.04 [0.91-1.28] | 29.5 [29.2-34.6] | 28.1 [28.1-28.4] | 0.167 [0.146-0.300] | 1.12 [1.08-1.43] | 22.3 [22.1-24.4] | 28.8 [28.6-29.0] | 36.1 [35.8-36.3] | 0.99 | 127.62 |
+| 4096 | 4 | 64 | 65536 | eager | 54.3 [46.0-56.7] | 28.5 [28.2-31.5] | 28.5 [28.3-28.8] | 85.0 [78.3-98.2] | 23.1 [22.9-26.4] | 66.0 [65.3-75.7] | 28.9 [28.7-29.0] | 36.7 [36.5-36.9] |  | 128.78 |
+| 4096 | 4 | 64 | 65536 | shared | 1.10 [0.95-1.41] | 52.3 [46.5-58.3] | 28.4 [28.3-28.8] | 0.230 [0.175-0.521] | 1.65 [1.52-2.05] | 24.1 [23.8-29.7] | 28.9 [28.7-29.0] | 36.3 [36.1-36.5] | 0.99 | 128.86 |
+| 4096 | 64 | 64 | 0 | eager | 30.9 [30.5-31.6] | 0.592 [0.571-0.609] | 0.223 [0.219-0.227] | 52.0 [51.1-52.6] | 23.1 [22.8-23.6] | 769 [756-785] | 0.139 [0.135-0.152] | 6.22 [6.20-6.29] |  |  |
+| 4096 | 64 | 64 | 0 | shared | 0.801 [0.791-0.918] | 0.636 [0.612-0.693] | 0.222 [0.219-0.224] | 0.120 [0.116-0.121] | 0.859 [0.850-0.864] | 47.0 [46.6-47.4] | 0.0902 [0.0866-0.0918] | 1.16 [1.14-1.17] | 0.19 |  |
+| 4096 | 64 | 64 | 256 | eager | 30.6 [30.3-31.3] | 2.32 [2.32-2.48] | 1.97 [1.97-2.00] | 51.7 [51.3-52.3] | 23.0 [22.9-23.7] | 762 [755-785] | 3.58 [3.56-3.67] | 16.8 [16.7-17.1] |  | 8.86 |
+| 4096 | 64 | 64 | 256 | shared | 0.891 [0.791-1.014] | 2.54 [2.50-2.61] | 1.97 [1.96-2.01] | 0.120 [0.118-0.122] | 0.970 [0.950-0.985] | 50.0 [49.5-50.4] | 3.52 [3.51-3.61] | 11.8 [11.7-12.0] | 0.70 | 8.86 |
+| 4096 | 64 | 64 | 4096 | eager | 32.6 [32.0-35.3] | 28.9 [28.3-30.0] | 28.2 [27.6-28.3] | 56.2 [54.5-61.6] | 23.4 [23.1-24.9] | 769 [757-831] | 28.9 [28.2-29.1] | 150 [147-151] |  | 126.56 |
+| 4096 | 64 | 64 | 4096 | shared | 1.08 [0.92-1.20] | 30.2 [29.1-31.7] | 28.2 [27.6-28.4] | 0.145 [0.120-0.227] | 1.39 [1.19-1.81] | 58.3 [54.3-75.7] | 28.7 [28.2-28.9] | 145 [142-145] | 0.97 | 126.86 |
+| 4096 | 64 | 64 | 65536 | eager | 50.6 [47.6-54.0] | 29.0 [28.4-29.6] | 28.5 [28.2-28.7] | 81.1 [78.7-85.6] | 24.4 [23.5-24.9] | 797 [778-816] | 28.9 [28.3-29.1] | 153 [151-155] |  | 127.89 |
+| 4096 | 64 | 64 | 65536 | shared | 1.02 [0.87-1.14] | 49.9 [44.0-51.4] | 28.4 [27.8-28.6] | 0.122 [0.118-0.143] | 1.78 [1.48-1.98] | 70.8 [67.6-75.3] | 28.7 [28.2-29.1] | 147 [144-148] | 0.96 | 127.52 |
 
 | P | N | T | W | mode | peak live bytes | window bytes after fork | window bytes after first advance | fork copied | KEEP copied | mutation copied |
 |---:|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|
@@ -615,45 +611,52 @@ below are edited by hand.
 
 The window grid was run twice back to back with the same binary; the tables
 are from the first run. Comparing the 128 median latency cells of the two
-runs: the median change was 1.0 %, 90 % of cells changed by at most 6.2 %,
-and the totals changed by a median of 0.7 % (at most 7.0 %). The largest
-change was a Shared KEEP median (0.146 to 0.188 µs at N=4, W=0). Byte counts
-were identical in both runs. Each statement in the reading below holds for
-both runs.
+runs: the median change was 0.9 %, 90 % of cells changed by at most 4.6 %,
+and the totals changed by a median of 0.7 % (at most 2.9 %). The largest
+change was a Shared KEEP median (0.167 to 0.250 µs at N=4, W=4096). Byte
+counts were identical in both runs. Each statement in the reading below holds
+for both runs.
+
+An earlier run, made while other builds loaded the machine, gave lower
+medians for the three ring copies at W = 65536: EagerCopy fork 39.1 µs (N=4)
+and 44.5 µs (N=64), Shared first advance 41.9 and 40.8 µs, EagerCopy KEEP
+69.3 and 72.2 µs. The cause of that difference was not investigated, so
+those three figures in particular should be read as varying between runs by
+more than the back-to-back comparison shows.
 
 ### Reading the window numbers
 
 These describe this run on this machine only, on the toy backend.
 
-- **Shared fork** measured 0.7 to 1.1 µs per fork at every W, W = 0
+- **Shared fork** measured 0.8 to 1.1 µs per fork at every W, W = 0
   included: the ring is shared, not copied. **EagerCopy fork** copies the
-  ring for every sibling and rose from 25.4 µs at W = 0 to 39.1 µs at
-  W = 65536 for N=4 (30.7 to 44.5 µs for N=64).
+  ring for every sibling and rose from 25.6 µs at W = 0 to 54.3 µs at
+  W = 65536 for N=4 (30.9 to 50.6 µs for N=64).
 - **First advance**: in Shared mode this is where each sibling copies the
   ring (mutation copied grows by N × W × 8 bytes). At W = 65536 it measured
-  41.9 µs (N=4) and 40.8 µs (N=64) against 28.8 and 29.0 µs in EagerCopy
+  52.3 µs (N=4) and 49.9 µs (N=64) against 28.5 and 29.0 µs in EagerCopy
   mode, where an advance on a ring the branch holds alone does not copy it
   (mutation copied 0). At W = 256 and 4096 the Shared first advance was
   within 10 % of EagerCopy's.
 - **Steady advance** with the window on was about 9× the window-off figure
-  at W = 256 (steady W/off 8.75 to 9.09 over both runs) and 124× to 138× at
-  W = 4096 and W = 65536 (125.65 to 128.78 in the recorded run). W = 65536
+  at W = 256 (steady W/off 8.86 to 9.01 over both runs) and 127× to 130× at
+  W = 4096 and W = 65536 (126.56 to 128.86 in the recorded run). W = 65536
   is no higher than W = 4096 here because at P=4096, T=64 the convolution
   covers at most 4160 entries either way; this grid does not measure a full
-  65536-entry ring. Shared and EagerCopy steady advance
-  agree within 1 % in the recorded run and within 6 % in the second.
+  65536-entry ring. Shared and EagerCopy steady advance agree within 2 % in
+  both runs.
 - **Prefix build** rose from about 0.1 ms with the window off to about 3.6 ms
-  at W = 256 and 28.4 to 29.8 ms at W = 4096 and 65536.
-- **Total S/E** was 0.34 (N=4) and 0.18 (N=64) with the window off, 0.93 and
-  0.70 at W = 256, and 0.96 to 0.99 at W = 4096 and 65536 (second run: 0.35,
-  0.18, 0.92, 0.69 and 0.96 to 1.00).
+  at W = 256 and 28.7 to 29.1 ms at W = 4096 and 65536.
+- **Total S/E** was 0.34 (N=4) and 0.19 (N=64) with the window off, 0.93 and
+  0.70 at W = 256, and 0.96 to 0.99 at W = 4096 and 65536 (second run: 0.34,
+  0.18, 0.92, 0.70 and 0.96 to 0.99).
 - **Window bytes**: after the forks, Shared mode holds one ring (W × 8 bytes)
   and EagerCopy mode N + 1 rings; after every sibling's first advance both
   modes hold N + 1 rings. At N=64, W = 65536 that is 524288 bytes against
   34078720 bytes (65 rings of 512 KiB) after the forks, and 34078720 bytes in
   both modes after the first advances.
-- **EagerCopy KEEP** copies the ring too: 49.9 to 69.3 µs per KEEP from W = 0
-  to W = 65536 at N=4. Shared KEEP stayed between 0.11 and 0.36 µs; the
+- **EagerCopy KEEP** copies the ring too: 49.9 to 85.0 µs per KEEP from W = 0
+  to W = 65536 at N=4. Shared KEEP stayed between 0.12 and 0.25 µs; the
   differences between those sub-microsecond medians are treated as
   unresolved.
 - **Peak live bytes** do not change with W because the column excludes
@@ -702,8 +705,8 @@ the model computation or the rest of `sample_and_advance`.
   variation).
 - No zero-copy or constant-time claim is made for any operation, and no
   performance benefit is claimed for real inference.
-- The sliding-window figures are provisional: two back-to-back runs, made
-  while other builds loaded the machine, of which the tables show the first. They cover one prefix length (P = 4096), one
+- The sliding-window figures come from two back-to-back runs, of which the
+  tables show the first. They cover one prefix length (P = 4096), one
   page size, one recurrent width and T = 64, and no full ring at W = 65536.
   The window and its convolution are part of the toy model only; they say
   nothing about the attention window of any real model, and the llama.cpp
