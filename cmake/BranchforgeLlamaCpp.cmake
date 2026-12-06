@@ -109,4 +109,42 @@ if(BUILD_TESTING)
   add_dependencies(branchforge_llama_cpp_tests branchforge_llama_cpp_test_model)
   add_test(NAME branchforge_llama_cpp_tests
     COMMAND branchforge_llama_cpp_tests "${BRANCHFORGE_LLAMA_CPP_TEST_MODEL}")
+
+  # Validation program for real model files; see docs/LLAMA_CPP.md. It links
+  # llama.cpp's build-info library (built with the common library, which
+  # BUILD_TESTING enables) to print the llama.cpp commit.
+  add_executable(branchforge_llama_cpp_validate tests/llama_cpp_validate.cpp)
+  target_include_directories(branchforge_llama_cpp_validate PRIVATE src)
+  target_link_libraries(branchforge_llama_cpp_validate
+    PRIVATE branchforge_llama_cpp llama llama-common-base Threads::Threads)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(branchforge_llama_cpp_validate
+      PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
+  add_dependencies(branchforge_llama_cpp_validate branchforge_llama_cpp_test_model)
+  # Smoke run on the generated model (random weights, a test tokenizer that
+  # splits text into 5-byte pieces): exercises every check with small sizes.
+  # Its results say nothing about a real model.
+  add_test(NAME branchforge_llama_cpp_validate_smoke
+    COMMAND branchforge_llama_cpp_validate "${BRANCHFORGE_LLAMA_CPP_TEST_MODEL}"
+      --context 512 --tokens 6 --siblings 3 --reps 1 --threads 2)
+
+  # A real model is never downloaded. Point this at a GGUF file that already
+  # exists to add a CTest entry that validates it with the default sizes.
+  set(BRANCHFORGE_LLAMA_CPP_VALIDATION_MODEL "" CACHE FILEPATH
+    "Existing GGUF model file to validate with branchforge_llama_cpp_validate (optional)")
+  if(BRANCHFORGE_LLAMA_CPP_VALIDATION_MODEL)
+    if(EXISTS "${BRANCHFORGE_LLAMA_CPP_VALIDATION_MODEL}" AND
+       NOT IS_DIRECTORY "${BRANCHFORGE_LLAMA_CPP_VALIDATION_MODEL}")
+      add_test(NAME branchforge_llama_cpp_validate_model
+        COMMAND branchforge_llama_cpp_validate
+          "${BRANCHFORGE_LLAMA_CPP_VALIDATION_MODEL}")
+      set_tests_properties(branchforge_llama_cpp_validate_model
+        PROPERTIES TIMEOUT 3600)
+    else()
+      message(WARNING "BRANCHFORGE_LLAMA_CPP_VALIDATION_MODEL is not an "
+        "existing file (${BRANCHFORGE_LLAMA_CPP_VALIDATION_MODEL}); no "
+        "validation test is added")
+    endif()
+  endif()
 endif()
