@@ -7,6 +7,31 @@ package accepts only requests for the same major and minor version.
 
 ## [Unreleased]
 
+### Added
+
+- `branchforge_llama_cpp_validate` (llama.cpp backend, built with
+  `BUILD_TESTING`): checks the numerical contract on a GGUF file you supply,
+  with per-sequence caches and a text prompt: sibling branches against fresh
+  replays, generation schedules, asynchronous generation with cancel and
+  retry, top-k, top-p and `min_p` choices against the sampling kernel, and
+  `engine_state_bytes`, plus report-only chunking, thread-count, timing and
+  memory figures. CTest runs it on the generated model;
+  `BRANCHFORGE_LLAMA_CPP_VALIDATION_MODEL` adds a run on an existing file.
+  Nothing is downloaded.
+- `branchforge_llama_cpp_tests` takes `--cache=per-sequence|unified|both` and
+  `--threads N`; the defaults are unchanged. It now checks `min_p`
+  generations on the llama.cpp backend.
+
+### Changed
+
+- `docs/LLAMA_CPP.md` records validation runs on two real models
+  (SmolLM2-360M-Instruct Q8_0 and LFM2-350M Q8_0) on one Apple M2 Pro: every
+  contract check, including sampling, asynchronous sampling, cancellation
+  and `min_p`, was bit-identical with per-sequence caches at 1 and 4
+  threads. It also records that splitting an advance into different calls
+  changed logits by up to 0.66 on a real model, and corrects the statement
+  of what the earlier real-model runs covered.
+
 ## [0.6.0] - 2026-12-06
 
 A min-p sampling filter, sliding-window benchmark cases and more test
