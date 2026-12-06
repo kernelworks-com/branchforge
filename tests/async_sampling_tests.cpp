@@ -794,6 +794,25 @@ void test_submission_errors() {
          c.stop_tokens = {1000};
        }),
        ErrorCode::InvalidArgument, "min_p NaN before a bad stop token");
+  both(branch, sampling_config([](SamplingConfig& c) { c.repeat_penalty = 0.0; }), ErrorCode::InvalidArgument,
+       "repeat_penalty 0");
+  both(branch, sampling_config([&](SamplingConfig& c) { c.frequency_penalty = kNaN; }),
+       ErrorCode::InvalidArgument, "frequency_penalty NaN");
+  both(branch, sampling_config([](SamplingConfig& c) { c.presence_penalty = -300.0; }),
+       ErrorCode::InvalidArgument, "presence_penalty -300");
+  both(branch, sampling_config([](SamplingConfig& c) { c.penalty_last_n = (1U << 20) + 1; }),
+       ErrorCode::InvalidArgument, "penalty_last_n above 2^20");
+  both(branch, sampling_config([&](SamplingConfig& c) {
+         c.temperature = 0.0;
+         c.repeat_penalty = kNaN;
+         c.penalty_last_n = 0;
+       }),
+       ErrorCode::InvalidArgument, "repeat_penalty NaN under greedy with penalty_last_n 0");
+  both(branch, sampling_config([](SamplingConfig& c) {
+         c.penalty_last_n = ~0U;
+         c.stop_tokens = {1000};
+       }),
+       ErrorCode::InvalidArgument, "penalty_last_n before a bad stop token");
   {
     // The asynchronous call reports the same message as the synchronous one,
     // and a bad top_p before a bad min_p.
@@ -805,6 +824,19 @@ void test_submission_errors() {
               base + ": " + row + ": messages differ or do not name " + named);
     };
     messages(sampling_config([](SamplingConfig& c) { c.min_p = -1.0; }), "min_p", "min_p message");
+    messages(sampling_config([](SamplingConfig& c) { c.repeat_penalty = 0.0; }), "repeat_penalty",
+             "repeat_penalty message");
+    messages(sampling_config([](SamplingConfig& c) { c.frequency_penalty = 257.0; }), "frequency_penalty",
+             "frequency_penalty message");
+    messages(sampling_config([](SamplingConfig& c) { c.presence_penalty = 257.0; }), "presence_penalty",
+             "presence_penalty message");
+    messages(sampling_config([](SamplingConfig& c) { c.penalty_last_n = ~0U; }), "penalty_last_n",
+             "penalty_last_n message");
+    messages(sampling_config([&](SamplingConfig& c) {
+               c.min_p = kNaN;
+               c.repeat_penalty = kNaN;
+             }),
+             "min_p", "min_p before repeat_penalty");
     messages(sampling_config([&](SamplingConfig& c) {
                c.top_p = 0.0;
                c.min_p = kNaN;

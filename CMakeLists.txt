@@ -70,6 +70,16 @@ if(BUILD_TESTING)
   target_include_directories(branchforge_sampler_tests PRIVATE src)
   add_test(NAME branchforge_sampler_tests COMMAND branchforge_sampler_tests)
 
+  # Repetition penalties against an independent oracle that samples with the
+  # frozen 0.4.0 routine; also uses the allocation tracker and pause points.
+  add_executable(branchforge_sampler_penalty_tests
+    tests/sampler_penalty_tests.cpp tests/sampler_reference_0_4.cpp
+    tests/allocation_tracker.cpp)
+  target_link_libraries(branchforge_sampler_penalty_tests PRIVATE branchforge Threads::Threads)
+  target_include_directories(branchforge_sampler_penalty_tests PRIVATE src)
+  add_test(NAME branchforge_sampler_penalty_tests COMMAND branchforge_sampler_penalty_tests)
+  set_tests_properties(branchforge_sampler_penalty_tests PROPERTIES TIMEOUT 300)
+
   # Injects allocation failures through the same replacement allocation
   # functions.
   add_executable(branchforge_allocation_failure_tests

@@ -224,11 +224,12 @@ struct ForkOptions {
 
 // Token selection of Runtime::sample_and_advance. The selection is a fixed
 // integer approximation of softmax sampling that gives the same token on
-// every platform for the same logits and random value.
+// every platform for the same logits and random value. The steps apply in
+// this order: repetition penalties, temperature, top-k, top-p, min-p.
 struct SamplingConfig {
-  // 0 (or -0) selects greedy decoding: the maximum logit, lowest id on ties;
-  // top_k, top_p and min_p are then ignored (but still validated). Must not
-  // be negative, NaN or infinite.
+  // 0 (or -0) selects greedy decoding: the maximum logit after the
+  // repetition penalties, lowest id on ties; top_k, top_p and min_p are then
+  // ignored (but still validated). Must not be negative, NaN or infinite.
   double temperature = 1.0;
   // Keep only the k most likely tokens; 0 disables top-k.
   std::uint32_t top_k = 0;
@@ -247,6 +248,28 @@ struct SamplingConfig {
   // 2^-32, the resolution of the rule (see docs/REFERENCE.md). 1 keeps only
   // the tokens whose weight equals the maximum's.
   double min_p = 0.0;
+  // Repetition penalties, applied to the logits before every other step,
+  // greedy decoding included. They count the occurrences c of each token
+  // among the branch's last penalty_last_n tokens: the history before the
+  // call (prompt tokens fed by advance included) followed by the tokens this
+  // call has fed so far. A stop token is never fed and never counted. Every
+  // token with c > 0 and a finite logit l becomes
+  //   l' = (l <= 0 ? l * repeat_penalty : l / repeat_penalty)
+  //        - c * frequency_penalty - presence_penalty,
+  // computed as described in docs/REFERENCE.md (frequency_penalty and
+  // presence_penalty are truncated to multiples of 2^-32). Non-finite logits
+  // are left as they are.
+  // In [2^-8, 2^8]; 1 leaves the logits' scale unchanged.
+  double repeat_penalty = 1.0;
+  // In [-256, 256]; negative values favour repeated tokens.
+  double frequency_penalty = 0.0;
+  // In [-256, 256]; negative values favour repeated tokens.
+  double presence_penalty = 0.0;
+  // Number of most recent tokens counted; at most 2^20. 0 turns the
+  // penalties off, and so do repeat_penalty 1 with frequency_penalty and
+  // presence_penalty below 2^-32 in magnitude. While they are off a call
+  // reads no history and allocates nothing for them.
+  std::uint32_t penalty_last_n = 64;
 };
 
 struct SampleResult {
@@ -589,8 +612,11 @@ class Runtime {
   // Errors: handle, runtime, Busy and StaleHandle errors as for advance;
   // InvalidArgument for a temperature that is negative, NaN, infinite or so
   // small that 1.4426950408889634 / temperature is not finite, for top_p
-  // outside (0, 1], for min_p NaN or outside [0, 1] (checked in that order),
-  // for a vocabulary above 2^23, or for max_tokens >= 1 on a
+  // outside (0, 1], for min_p NaN or outside [0, 1], for a vocabulary above
+  // 2^23, for repeat_penalty NaN or outside [2^-8, 2^8], for
+  // frequency_penalty or presence_penalty NaN or outside [-256, 256], for
+  // penalty_last_n above 2^20 (checked in that order, and whether or not the
+  // penalties are in effect), or for max_tokens >= 1 on a
   // backend state without logits; InvalidToken for a stop token outside the
   // vocabulary; PositionLimit when position + max_tokens exceeds
   // Config::max_position (checked before sampling, whether or not a stop

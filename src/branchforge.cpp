@@ -1825,6 +1825,21 @@ detail::OperationRunner::begin_sample(
             return make_error(ErrorCode::InvalidArgument,
                               "sampling supports at most 2^23 vocabulary "
                               "entries");
+          case SamplingConfigError::RepeatPenalty:
+            return make_error(ErrorCode::InvalidArgument,
+                              "sampling repeat_penalty must be in "
+                              "[2^-8, 2^8]");
+          case SamplingConfigError::FrequencyPenalty:
+            return make_error(ErrorCode::InvalidArgument,
+                              "sampling frequency_penalty must be in "
+                              "[-256, 256]");
+          case SamplingConfigError::PresencePenalty:
+            return make_error(ErrorCode::InvalidArgument,
+                              "sampling presence_penalty must be in "
+                              "[-256, 256]");
+          case SamplingConfigError::PenaltyLastN:
+            return make_error(ErrorCode::InvalidArgument,
+                              "sampling penalty_last_n must be at most 2^20");
           case SamplingConfigError::StopToken:
             return make_error(ErrorCode::InvalidToken,
                               "stop token ID is outside the configured "
@@ -1964,6 +1979,14 @@ namespace {
 // records the outcome. Nothing here is published unless the generation
 // commits. The kernel's working memory is allocated on the first choice and
 // reused by every later one.
+//
+// With repetition penalties in effect the Generation also holds the penalty
+// window: the last penalty_last_n tokens of the branch (a ring) and the
+// number of occurrences of every token id in it. It is seeded from the
+// branch's published history by seed_history() before the first choice,
+// updated by every Feed choice, and discarded with the Generation, so a
+// failed or cancelled call leaves nothing behind and its retry, like a
+// generation split into several calls, sees the same window.
 class Generation {
  public:
   enum class Failure { None, NonFiniteLogits, LogitCount, Allocation };
@@ -1971,7 +1994,48 @@ class Generation {
   Generation(const SamplingConfig& config,
              const SamplingStream& stream,
              std::uint32_t vocabulary)
-      : config_(config), stream_(stream), vocabulary_(vocabulary) {}
+      : config_(config),
+        stream_(stream),
+        vocabulary_(vocabulary),
+        penalized_(detail::penalties_active(config)),
+        rule_(detail::penalty_rule(config)) {}
+
+  // Whether the repetition penalties change logits, so that the branch's
+  // history must be passed to seed_history() before the first choice.
+  [[nodiscard]] bool needs_history() const noexcept {
+    return penalized_ && config_.max_tokens != 0;
+  }
+
+  // Seeds the penalty window with the last tokens of `history_length`
+  // published tokens: allocates the window for at most `history_length` +
+  // max_tokens entries, then calls `read(first, count)`, which must return
+  // the `count` published tokens starting at position `first` (in order).
+  // Returns false, with failure() Allocation, if the buffers cannot be
+  // allocated; other exceptions from `read` propagate.
+  template <typename Read>
+  bool seed_history(std::uint64_t history_length, Read&& read) {
+    const std::uint64_t n = config_.penalty_last_n;
+    const std::uint64_t capacity =
+        std::min<std::uint64_t>(n, history_length + config_.max_tokens);
+    const std::uint64_t seeded = std::min<std::uint64_t>(n, history_length);
+    try {
+      counts_.assign(vocabulary_, 0);
+      ring_.assign(static_cast<std::size_t>(capacity), 0);
+      penalized_logits_.resize(vocabulary_);
+      const auto first = history_length - seeded;
+      const auto tail = read(first, static_cast<std::size_t>(seeded));
+      for (const TokenId token : tail) {
+        if (token >= vocabulary_) {
+          throw std::logic_error("history token outside the vocabulary");
+        }
+        count(token);
+      }
+    } catch (const std::bad_alloc&) {
+      failure_ = Failure::Allocation;
+      return false;
+    }
+    return true;
+  }
 
   // Never throws.
   detail::TokenChoice choose(std::span<const float> logits) noexcept {
@@ -1985,7 +2049,14 @@ class Generation {
     }
     TokenId token = 0;
     try {
-      if (!detail::sample_token(logits, config_, r, token, scratch_)) {
+      std::span<const float> sampled = logits;
+      if (penalized_) {
+        // The window was seeded before the first choice, so the buffers
+        // have the vocabulary's size and nothing here allocates.
+        detail::apply_penalties(logits, counts_, rule_, penalized_logits_);
+        sampled = penalized_logits_;
+      }
+      if (!detail::sample_token(sampled, config_, r, token, scratch_)) {
         failure_ = Failure::NonFiniteLogits;
         return {Kind::Fail, 0};
       }
@@ -1999,6 +2070,10 @@ class Generation {
       // sample_token and push_back throw only std::bad_alloc.
       failure_ = Failure::Allocation;
       return {Kind::Fail, 0};
+    }
+    if (penalized_) {
+      // The token is fed, so it enters the window.
+      count(token);
     }
     return {Kind::Feed, token};
   }
@@ -2037,6 +2112,24 @@ class Generation {
   }
 
  private:
+  // Appends `token` to the window, dropping the oldest entry once the
+  // window holds penalty_last_n tokens. The ring never grows: it was sized
+  // for every token the call can count.
+  void count(TokenId token) noexcept {
+    if (ring_.empty()) {
+      return;
+    }
+    if (ring_size_ == ring_.size()) {
+      --counts_[ring_[ring_head_]];
+      ring_[ring_head_] = token;
+      ring_head_ = (ring_head_ + 1) % ring_.size();
+    } else {
+      ring_[(ring_head_ + ring_size_) % ring_.size()] = token;
+      ++ring_size_;
+    }
+    ++counts_[token];
+  }
+
   const SamplingConfig& config_;
   SamplingStream stream_;
   std::uint32_t vocabulary_;
@@ -2044,7 +2137,33 @@ class Generation {
   std::vector<TokenId> tokens_;
   std::optional<TokenId> stop_token_;
   Failure failure_ = Failure::None;
+  // Repetition penalties; the buffers stay empty unless penalized_.
+  bool penalized_;
+  detail::PenaltyRule rule_;
+  std::vector<std::uint32_t> counts_;
+  std::vector<TokenId> ring_;
+  std::size_t ring_head_ = 0;
+  std::size_t ring_size_ = 0;
+  std::vector<float> penalized_logits_;
 };
+
+// Reads `count` tokens of the reference model's attention history from
+// position `first` on. The tokens below the published position are
+// immutable, so this is safe while the branch is Advancing.
+std::vector<TokenId> published_tokens(const Snapshot::State& state,
+                                      const Config& config,
+                                      std::uint64_t first,
+                                      std::size_t count) {
+  const std::size_t page_tokens = config.attention_page_tokens;
+  std::vector<TokenId> tokens;
+  tokens.reserve(count);
+  for (std::uint64_t q = first; q < first + count; ++q) {
+    tokens.push_back(
+        state.pages.at(static_cast<std::size_t>(q / page_tokens))
+            ->tokens.at(static_cast<std::size_t>(q % page_tokens)));
+  }
+  return tokens;
+}
 
 }  // namespace
 
@@ -2065,6 +2184,30 @@ Result<SampleResult> detail::OperationRunner::execute_sample(
     }
     Generation generation(config, control.state.sampling,
                           context.config.vocabulary_size);
+    if (generation.needs_history()) {
+      // The penalty window starts from the published history, read before
+      // anything is staged (and, for a backend, before it takes any engine
+      // lock).
+      bool seeded = false;
+      if (context.backend) {
+        const StateView history = context.backend->view(*control.state.backend);
+        const std::span<const TokenId> tokens = history.attention_tokens;
+        seeded = generation.seed_history(
+            tokens.size(), [tokens](std::uint64_t first, std::size_t count) {
+              return tokens.subspan(static_cast<std::size_t>(first), count);
+            });
+      } else {
+        const Snapshot::State& published = control.state;
+        seeded = generation.seed_history(
+            published.position,
+            [&published, &context](std::uint64_t first, std::size_t count) {
+              return published_tokens(published, context.config, first, count);
+            });
+      }
+      if (!seeded) {
+        return generation.error();
+      }
+    }
     if (context.backend) {
       // The backend calls the checkpoint after each fed token, with the
       // number fed so far, and never after a Stop choice.
