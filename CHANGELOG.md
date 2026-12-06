@@ -7,8 +7,35 @@ package accepts only requests for the same major and minor version.
 
 ## [Unreleased]
 
+`SamplingConfig` has four new members, so code built against 0.6.0 must be
+rebuilt, and code that names every member in a designated initializer must
+add `.repeat_penalty`, `.frequency_penalty`, `.presence_penalty` and
+`.penalty_last_n`.
+
 ### Added
 
+- Repetition penalties for `sample_and_advance` and
+  `sample_and_advance_async`: `SamplingConfig::repeat_penalty` (1.0),
+  `frequency_penalty` (0.0), `presence_penalty` (0.0) and `penalty_last_n`
+  (64). They apply before temperature, top-k, top-p and min-p, and also
+  under greedy decoding. Every token that occurs c > 0 times among the
+  branch's last `penalty_last_n` tokens and has a finite logit gets the
+  repeat penalty once (a positive logit is divided, a zero or negative one
+  multiplied), then loses `c * frequency_penalty + presence_penalty`; the
+  exact arithmetic, chosen so that every platform computes the same value,
+  is in `docs/REFERENCE.md`. The window is the branch's history before the
+  call (tokens fed by `advance` count, and forks inherit it) followed by the
+  tokens the call has fed; a stop token is never counted. Non-finite logits
+  are left unchanged. With the defaults, with `penalty_last_n` 0, or with
+  repeat 1 and the other two below 2^-32, the penalties are off: no result
+  changes and nothing is read or allocated. Out-of-range values are
+  `InvalidArgument` (`repeat_penalty` in [2^-8, 2^8], the other two in
+  [-256, 256], `penalty_last_n` at most 2^20), checked even when the
+  penalties are off. The definition is that of llama.cpp's penalties
+  sampler, but results are not bit-identical with llama.cpp. When on, each
+  sampled token costs a copy of the logits and each call a read of the
+  history; speed was not measured, and the penalties are not tested on the
+  llama.cpp backend.
 - `branchforge_llama_cpp_validate` (llama.cpp backend, built with
   `BUILD_TESTING`): checks the numerical contract on a GGUF file you supply,
   with per-sequence caches and a text prompt: sibling branches against fresh
