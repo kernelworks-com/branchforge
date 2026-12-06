@@ -3,8 +3,9 @@
 An optional adapter that runs Branchforge snapshots and branches on
 [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT license), pinned to
 tag `b12844` (commit `db1165480c214ae0634bb6ad8a6ddc3783f6022b`). It is
-experimental, CPU only, and built in the build tree only: neither the adapter
-nor its header nor llama.cpp is installed or exported by `cmake --install`.
+experimental and CPU only. It can be used from its build tree or installed as
+the optional `llama_cpp` component of the CMake package; see
+[Installed package](#installed-package).
 
 The adapter is a thin layer over llama.cpp's sequence operations. llama.cpp
 stores and shares the model state; Branchforge maps its handles, lifecycle
@@ -42,10 +43,61 @@ random-weight LFM2 model (`lfm2-dense.gguf`, about 4.5 MB, vocabulary 128)
 with a fixed seed into the build tree. It is a test fixture, not a useful
 language model.
 
+## Installed package
+
+`cmake --install` of a build configured with the option ON installs the
+backend as the optional `llama_cpp` component of the Branchforge CMake package:
+`branchforge/llama_cpp.hpp`, the adapter library `libbranchforge_llama_cpp.a`,
+an exported target `branchforge::llama_cpp`, llama.cpp's four static libraries
+(`libllama.a`, `libggml.a`, `libggml-cpu.a`, `libggml-base.a`) in the private
+directory `lib/branchforge/llama.cpp/`, and llama.cpp's `LICENSE` plus the
+notices of individual source files compiled into those libraries in
+`share/doc/branchforge/third_party/llama.cpp/`. No llama.cpp header and none
+of llama.cpp's CMake or pkg-config files are installed. A program requests the
+component with
+`find_package(branchforge 0.6 CONFIG REQUIRED COMPONENTS llama_cpp)` and links
+`branchforge::llama_cpp`, which brings the llama.cpp libraries and the system
+libraries they need (threads, `libm`, and `libdl` on Linux), each library
+listed before the ones it depends on. See [build help](BUILDING.md#install-with-the-llamacpp-backend)
+for an example. An install built with the option OFF is unchanged and rejects
+a request for the component at configure time.
+
+Tested: on macOS arm64 with Apple Clang 17, `scripts/check_install.py
+--from-build` installs a build tree, copies the install to a path containing a
+space, and builds and runs a consumer that forks, advances and generates on
+the generated test model. On Linux (GCC 13, x86-64 and arm64) the same check
+runs only in CI. Nothing else is tested; in particular Windows is not.
+
+Limits of the installed package:
+
+- Static libraries only, CPU only, no ABI promise; the backend stays
+  experimental.
+- Instruction set. llama.cpp is built with `GGML_NATIVE` off, so the libraries
+  do not depend on the build machine's CPU but use llama.cpp's non-native
+  defaults. On x86-64 those enable SSE4.2, AVX, AVX2, FMA, F16C and BMI2
+  (`-msse4.2 -mf16c -mfma -mbmi2 -mavx -mavx2`; no AVX-512, AVX-VNNI or AMX),
+  so the program needs a CPU with these extensions. llama.cpp turns these
+  defaults off, leaving the compiler's baseline x86-64 target, when CMake
+  cross-compiles or `SOURCE_DATE_EPOCH` is set in the environment at configure
+  time. On arm64 no architecture flag is added: the compiler's default target
+  applies (Apple Clang: `apple-m1`). The x86-64 flags are read from llama.cpp's
+  CMake files at the pinned commit, not checked on an x86-64 build here.
+- Not position-independent: llama.cpp builds position-independent code only
+  for shared libraries, so the installed libraries cannot go into a shared
+  library unless the build was configured with
+  `-DCMAKE_POSITION_INDEPENDENT_CODE=ON` (that option reaches llama.cpp's
+  targets; a shared-library consumer was not tested).
+- One copy of llama.cpp per program: do not link another llama.cpp or ggml
+  (your own build, or a library that bundles one) into the same program. Their
+  symbols would be duplicated or mismatched. The installed llama.cpp libraries
+  are private to `branchforge::llama_cpp` and come without headers.
+- Build the program with the same compiler and C++ standard library as the
+  install; the libraries are C++ and use the standard library internally.
+
 ## Use
 
-Link the build-tree target `branchforge::llama_cpp` and include
-`branchforge/llama_cpp.hpp`:
+Link `branchforge::llama_cpp`, the build-tree target or the installed one (see
+[above](#installed-package)), and include `branchforge/llama_cpp.hpp`:
 
 ```cpp
 branchforge::LlamaCppConfig config;
@@ -598,7 +650,8 @@ of text quality. Timings on an idle machine remain to be measured.
 - At most `max_states` live states, at most 255 (llama.cpp's sequence
   limit minus the scratch sequence), and fewer than `context_tokens`.
 - CPU only. No GPU build is supported or tested.
-- Build tree only: no install, export or package configuration yet.
+- The installed package is static, CPU only and bound to one instruction-set
+  choice and one compiler; see [Installed package](#installed-package).
 - A generation, synchronous or asynchronous, holds the engine lock for the
   whole call, so other engine calls of the runtime wait for it. Every call
   copies the branch's sequence once.
