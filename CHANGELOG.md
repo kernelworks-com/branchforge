@@ -7,6 +7,13 @@ package accepts only requests for the same major and minor version.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-06
+
+A min-p sampling filter, sliding-window benchmark cases and more test
+coverage. `SamplingConfig` has a new member, so code built against 0.5.0 must
+be rebuilt, code that names every member in a designated initializer must add
+`.min_p`, and `find_package` requests must ask for `0.6`.
+
 ### Added
 
 - `SamplingConfig::min_p` (default 0, off): after temperature, top-k and
@@ -299,7 +306,8 @@ cancellation.
   runs it with `--quick` as a smoke test. Method, one recorded run and its
   limits are in `docs/BENCHMARKS.md`.
 
-[Unreleased]: https://github.com/kernelworks-com/branchforge/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/kernelworks-com/branchforge/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/kernelworks-com/branchforge/releases/tag/v0.6.0
 [0.5.0]: https://github.com/kernelworks-com/branchforge/releases/tag/v0.5.0
 [0.4.1]: https://github.com/kernelworks-com/branchforge/releases/tag/v0.4.1
 [0.4.0]: https://github.com/kernelworks-com/branchforge/releases/tag/v0.4.0
