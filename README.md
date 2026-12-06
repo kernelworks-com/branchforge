@@ -72,10 +72,10 @@ shows error handling, branching, inspection, and cleanup. See the
 - A `Busy` result when another mutation holds the branch, plus automatic cleanup.
 - `advance_async` with a waitable, cancellable `Operation`; a cancelled advance rolls
   the branch back ([details](docs/REFERENCE.md#asynchronous-advance)).
-- An optional, experimental CPU-only [llama.cpp backend](docs/LLAMA_CPP.md), built from source and tested with a small random-weight model.
+- An optional, experimental CPU-only [llama.cpp backend](docs/LLAMA_CPP.md), built from source, tested with a small random-weight model and checked locally on two small real models.
 
-GPU backends and validation with
-real models are future work; the sliding window is not available on the llama.cpp
+GPU backends are future work, and real-model validation so far is two local
+runs on one machine; the sliding window is not available on the llama.cpp
 backend. Branches do not merge, and application side effects are outside the
 snapshot. The [CPU benchmark](docs/BENCHMARKS.md) measures only the toy runtime's
 storage and lifecycle cost; no performance advantage is claimed for real models.

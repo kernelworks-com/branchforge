@@ -501,7 +501,8 @@ An optional, experimental backend runs the same API on llama.cpp:
 `create_llama_cpp_runtime(LlamaCppConfig)` in `branchforge/llama_cpp.hpp`
 returns a `Runtime` whose snapshots and branches hold llama.cpp sequence
 state. It is built only with `-DBRANCHFORGE_BACKEND_LLAMA_CPP=ON`, is CPU only,
-and is not installed. Its numerical contract, capacity limits, extra
+and is installed as the optional `llama_cpp` package component of such a
+build. Its numerical contract, capacity limits, extra
 `ResourceExhausted` cases and what it delegates to the engine are described in
 [the llama.cpp backend page](LLAMA_CPP.md).
 
@@ -515,8 +516,8 @@ decode. A cancelled generation keeps none of its tokens. There are no device
 leases, waiting backpressure, or device memory yet. Further sampling
 methods (repetition penalties that count only generated tokens, for example),
 a sliding window on the llama.cpp backend, finer-grained recurrent deltas,
-checkpoint/replay, eviction policies, real-model benchmarks, packaging of the
-llama.cpp adapter, and GPU backends remain future work.
+checkpoint/replay, eviction policies, real-model benchmarks, release bundles
+with the llama.cpp adapter, and GPU backends remain future work.
 
 Concurrent use is tested by running calls from several threads. CI runs the
 reference-model tests under ThreadSanitizer on Ubuntu 24.04 with Clang 18,
