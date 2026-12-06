@@ -268,12 +268,21 @@ sequence. `sample_and_advance_async` is compared with the synchronous call;
 after a cancel before start, after each fed token or after the commit, the
 branch's view, stream, boundary logits and `memory_stats()` are checked,
 a retry is compared again, and afterwards every engine sequence must be
-free. These generation checks have run on the generated model only.
+free. With `min_p` set (five settings, 0.05 to 1, with and without top-k
+and top-p), every token chosen by a one-token generation must be the
+sampling kernel's choice on the branch's stored logits, in both cache
+modes, and in the per-sequence cache one call of 12 tokens must equal the
+one-token loop; the test fails if `min_p` below 1 never removes a token.
+These generation checks have run on the generated model only.
 
 The contract covers `unified_cache = false` only. With per-sequence caches
 every advance check above, the randomized lifecycle test (8 seeds × 80
 operations) and the concurrent test were bit-identical on both real-model
-files listed under Measurements.
+files listed under Measurements, in runs of the test program as it was
+before generation was added. The current program stops at its first
+failure and runs the unified cache first, so on these models it has to be
+run with `--cache=per-sequence` to reach the per-sequence checks (see
+[Validating a real model](#validating-a-real-model)).
 
 **`unified_cache = true` is outside the contract and can return different
 logits.** The targeted checks above are bit-identical with it, but the
@@ -403,6 +412,73 @@ Apart from the generation timing above, no performance measurement is made,
 and no performance advantage over llama.cpp's own sequence sharing is
 claimed.
 
+## Validating a real model
+
+No model is downloaded by the build or by CI. To check the backend on a GGUF
+file you already have, two programs are built with the option ON and
+`BUILD_TESTING`:
+
+```sh
+build-llama/branchforge_llama_cpp_tests model.gguf --cache=per-sequence [--threads N]
+build-llama/branchforge_llama_cpp_validate model.gguf [--threads N] [--context N] [--tokens N] [--siblings N] [--reps N]
+```
+
+`branchforge_llama_cpp_tests` is the CI suite. Its defaults (`--cache=both`,
+`--threads 1`) are what CTest runs; it uses random token ids and stops at
+its first failure, unified cache first.
+
+`branchforge_llama_cpp_validate` uses per-sequence caches only and a fixed
+English prompt tokenized by the model's own tokenizer. Defaults: 1 thread,
+`context_tokens` 1024, T = 32 generated tokens, 4 siblings, 5 timing
+repetitions. It prints the model's architecture and name metadata,
+vocabulary, the llama.cpp build and commit, the thread count and context,
+then one `PASS` or `FAIL` line per contract check with counts, the largest
+logit difference and how often the highest-scoring token changed, and exits
+with status 1 if any check failed:
+
+1. N sibling branches forked from one kept prompt snapshot, advanced with
+   different texts and generated with different sampling settings in
+   alternation, each compared bit for bit (logits after every call and token
+   history) with a freshly created runtime replaying the same calls; every
+   sampled token must also be the sampling kernel's choice on the replayed
+   logits.
+2. `sample_and_advance` of T tokens against T calls of one token and against
+   the public one-token loop on a fresh runtime (tokens and final logits),
+   for greedy, plain and filtered sampling.
+3. `sample_and_advance_async` against the synchronous call; a cancel before
+   start and one in the middle of the generation leave the branch's view,
+   stream, boundary logits and `engine_state_bytes` unchanged, and a retry
+   equals the straight run; `advance_async` against `advance`.
+4. Sampling with top-k, top-p and `min_p` 0, 0.02, 0.05, 0.1, 0.2 and 0.5:
+   every chosen token must be the kernel's choice on the logits the branch
+   returns. For each setting it reports at how many steps `min_p` removed
+   tokens that the other filters kept, and how often that changed the
+   choice.
+5. `engine_state_bytes` returns to its baseline once everything is released.
+
+Lines marked `REPORT-ONLY` are measurements and never fail the run: the
+prompt advanced in calls of 16 tokens versus one call; 1 thread versus
+`--threads N` (skipped when N is 1); median timings of the prompt advance, a
+T-token generation, and a fork plus a one-token advance, next to raw
+llama.cpp calls on the same model doing the same engine work (one sequence
+copy and the same decodes, no sampling) in the same process; and the peak
+resident memory. The raw comparison loads the model file a second time, so
+the final peak includes a second mapping of the weights.
+
+Setting the CMake cache variable `BRANCHFORGE_LLAMA_CPP_VALIDATION_MODEL` to
+an existing file adds a CTest entry that runs the validation program on it
+with the defaults. CI only runs it on the generated model with small sizes
+(`branchforge_llama_cpp_validate_smoke`); on that model, with random weights
+and a test tokenizer that hashes 5-byte pieces of text into token ids, the
+results say nothing about a real model.
+
+### Real-model validation runs
+
+None yet. The validation program and the `min_p` checks have run only on the
+generated model. No real model has been run with sampling, asynchronous
+sampling, cancellation or `min_p`; the only real-model runs are the two
+advance-only runs under [Real models](#real-models).
+
 ## Limits
 
 - Branchforge does not own, page or share the engine's memory. Sharing and
@@ -424,9 +500,11 @@ claimed.
   caches it is small next to the engine's sequence copy, which covers
   `context_tokens` cells per layer.
 - No sliding-window component.
-- No real-model run with sampling: generation is tested only on the
-  generated model.
+- No real-model run with sampling, asynchronous sampling, cancellation or
+  `min_p`: these are tested only on the generated model. See
+  [Validating a real model](#validating-a-real-model) for the program that
+  checks them on a model file.
 - Tested in CI only with the generated random-weight LFM2 model, plus the two
-  local LFM2-350M runs described above.
+  local advance-only LFM2-350M runs described above.
 - `unified_cache = true` is not bit-reproducible and can return visibly
   different logits on a quantized model; see the numerical contract.
