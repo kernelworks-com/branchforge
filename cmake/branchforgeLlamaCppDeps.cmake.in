@@ -1,0 +1,86 @@
+# Generated from cmake/branchforgeLlamaCppDeps.cmake.in. Do not edit.
+#
+# Link information for the llama_cpp component: imported targets for the
+# llama.cpp static archives installed in <libdir>/branchforge/llama.cpp, and
+# their link to branchforge::llama_cpp. Loaded by branchforgeConfig.cmake after
+# branchforgeLlamaCppTargets.cmake. No llama.cpp headers or CMake files are
+# installed, so these targets carry only archives and system libraries; they
+# are not for direct use.
+#
+# The dependencies mirror llama.cpp's own CMake files at the pinned commit:
+# llama -> ggml (public); ggml -> ggml-cpu, ggml-base (public) and dl on Linux;
+# ggml-cpu -> ggml-base; ggml-base -> Threads, m (not on Windows) and dl on
+# Android. Every archive is listed before the archives it needs, so linkers
+# that resolve symbols in one pass (GNU ld) see them in a working order.
+
+if(TARGET branchforge::detail_llama)
+  return()
+endif()
+
+# The archive directory and this file are both under the install's libdir.
+get_filename_component(_branchforge_llama_dir
+  "${CMAKE_CURRENT_LIST_DIR}/../../branchforge/llama.cpp" ABSOLUTE)
+
+set(_branchforge_llama_missing "")
+foreach(_branchforge_llama_archive llama ggml ggml-cpu ggml-base)
+  set(_branchforge_llama_file
+    "${_branchforge_llama_dir}/@CMAKE_STATIC_LIBRARY_PREFIX@${_branchforge_llama_archive}@CMAKE_STATIC_LIBRARY_SUFFIX@")
+  if(NOT EXISTS "${_branchforge_llama_file}")
+    list(APPEND _branchforge_llama_missing "${_branchforge_llama_file}")
+  endif()
+endforeach()
+if(_branchforge_llama_missing)
+  set(branchforge_llama_cpp_FOUND FALSE)
+  list(JOIN _branchforge_llama_missing ", " _branchforge_llama_missing)
+  string(CONCAT branchforge_NOT_FOUND_MESSAGE
+    "The llama_cpp component of this branchforge install is incomplete; "
+    "missing: ${_branchforge_llama_missing}")
+  unset(_branchforge_llama_missing)
+  unset(_branchforge_llama_file)
+  unset(_branchforge_llama_dir)
+  return()
+endif()
+
+foreach(_branchforge_llama_archive llama ggml ggml-cpu ggml-base)
+  string(REPLACE "-" "_" _branchforge_llama_target "${_branchforge_llama_archive}")
+  add_library(branchforge::detail_${_branchforge_llama_target} STATIC IMPORTED)
+  set_target_properties(branchforge::detail_${_branchforge_llama_target} PROPERTIES
+    IMPORTED_LOCATION
+      "${_branchforge_llama_dir}/@CMAKE_STATIC_LIBRARY_PREFIX@${_branchforge_llama_archive}@CMAKE_STATIC_LIBRARY_SUFFIX@"
+    IMPORTED_LINK_INTERFACE_LANGUAGES CXX
+  )
+endforeach()
+
+set_property(TARGET branchforge::detail_llama PROPERTY INTERFACE_LINK_LIBRARIES
+  branchforge::detail_ggml Threads::Threads)
+
+set_property(TARGET branchforge::detail_ggml PROPERTY INTERFACE_LINK_LIBRARIES
+  branchforge::detail_ggml_cpu branchforge::detail_ggml_base)
+if(CMAKE_SYSTEM_NAME MATCHES "Linux")
+  set_property(TARGET branchforge::detail_ggml APPEND PROPERTY
+    INTERFACE_LINK_LIBRARIES dl)
+endif()
+
+set_property(TARGET branchforge::detail_ggml_cpu PROPERTY INTERFACE_LINK_LIBRARIES
+  branchforge::detail_ggml_base)
+
+set_property(TARGET branchforge::detail_ggml_base PROPERTY INTERFACE_LINK_LIBRARIES
+  Threads::Threads)
+if(NOT WIN32)
+  set_property(TARGET branchforge::detail_ggml_base APPEND PROPERTY
+    INTERFACE_LINK_LIBRARIES m)
+endif()
+if(CMAKE_SYSTEM_NAME MATCHES "Android")
+  set_property(TARGET branchforge::detail_ggml_base APPEND PROPERTY
+    INTERFACE_LINK_LIBRARIES dl)
+endif()
+
+# The adapter archive comes before llama.cpp's on the link line.
+set_property(TARGET branchforge::llama_cpp APPEND PROPERTY INTERFACE_LINK_LIBRARIES
+  "$<LINK_ONLY:branchforge::detail_llama>")
+
+unset(_branchforge_llama_archive)
+unset(_branchforge_llama_target)
+unset(_branchforge_llama_missing)
+unset(_branchforge_llama_file)
+unset(_branchforge_llama_dir)

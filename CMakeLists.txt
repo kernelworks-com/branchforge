@@ -109,7 +109,9 @@ install(TARGETS branchforge
   LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
   INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 )
-# The llama.cpp backend header is build-tree only for now.
+# The llama.cpp backend header is installed with the backend's package
+# component, only when BRANCHFORGE_BACKEND_LLAMA_CPP is ON; see
+# cmake/BranchforgeLlamaCpp.cmake.
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
   PATTERN llama_cpp.hpp EXCLUDE)
 install(EXPORT branchforgeTargets
@@ -181,8 +183,9 @@ if(BRANCHFORGE_BUILD_BENCHMARKS)
   endif()
 endif()
 
-# Optional llama.cpp model backend (CPU only, fetches llama.cpp). Built in the
-# build tree only; see docs/LLAMA_CPP.md.
+# Optional llama.cpp model backend (CPU only, fetches llama.cpp). When ON, it is
+# also installed as the llama_cpp component of the CMake package; see
+# docs/LLAMA_CPP.md.
 option(BRANCHFORGE_BACKEND_LLAMA_CPP "Build the llama.cpp backend and its tests" OFF)
 if(BRANCHFORGE_BACKEND_LLAMA_CPP)
   include(cmake/BranchforgeLlamaCpp.cmake)

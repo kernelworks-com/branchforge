@@ -4,4 +4,35 @@
 include(CMakeFindDependencyMacro)
 find_dependency(Threads)
 include("${CMAKE_CURRENT_LIST_DIR}/branchforgeTargets.cmake")
+
+# Optional components. llama_cpp (target branchforge::llama_cpp) exists only in
+# an install built with -DBRANCHFORGE_BACKEND_LLAMA_CPP=ON, and its targets are
+# loaded only when it is requested.
+foreach(_branchforge_component IN LISTS branchforge_FIND_COMPONENTS)
+  if(_branchforge_component STREQUAL "llama_cpp")
+    if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/branchforgeLlamaCppTargets.cmake")
+      set(branchforge_llama_cpp_FOUND TRUE)
+      include("${CMAKE_CURRENT_LIST_DIR}/branchforgeLlamaCppTargets.cmake")
+      # Sets branchforge_llama_cpp_FOUND to FALSE if an archive is missing.
+      include("${CMAKE_CURRENT_LIST_DIR}/branchforgeLlamaCppDeps.cmake")
+    else()
+      set(branchforge_llama_cpp_FOUND FALSE)
+      if(branchforge_FIND_REQUIRED_llama_cpp AND NOT branchforge_NOT_FOUND_MESSAGE)
+        string(CONCAT branchforge_NOT_FOUND_MESSAGE
+          "This branchforge install has no llama_cpp component: it was built "
+          "without -DBRANCHFORGE_BACKEND_LLAMA_CPP=ON. Install a build "
+          "configured with that option to use branchforge::llama_cpp.")
+      endif()
+    endif()
+  else()
+    set(branchforge_${_branchforge_component}_FOUND FALSE)
+    if(branchforge_FIND_REQUIRED_${_branchforge_component} AND
+       NOT branchforge_NOT_FOUND_MESSAGE)
+      set(branchforge_NOT_FOUND_MESSAGE
+        "Unknown branchforge component: ${_branchforge_component}")
+    endif()
+  endif()
+endforeach()
+unset(_branchforge_component)
+
 check_required_components(branchforge)
