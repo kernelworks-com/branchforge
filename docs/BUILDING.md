@@ -3,7 +3,7 @@
 Requires CMake 3.20 or newer and a C++20 compiler. The CPU examples need no GPU,
 model downloads, account, or third-party runtime libraries.
 
-For 0.5.x, GCC 13 and Clang 18 are checked in [CI](../.github/CI.md); local
+For 0.6.x, GCC 13 and Clang 18 are checked in [CI](../.github/CI.md); local
 checks were run with Apple Clang 17.
 
 ## Check your tools
@@ -64,7 +64,7 @@ cmake --install build --prefix "$HOME/.local/branchforge"
 In your project's `CMakeLists.txt`:
 
 ```cmake
-find_package(branchforge 0.5 CONFIG REQUIRED)
+find_package(branchforge 0.6 CONFIG REQUIRED)
 add_executable(app main.cpp)
 target_link_libraries(app PRIVATE branchforge::branchforge)
 ```
