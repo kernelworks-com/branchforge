@@ -151,9 +151,11 @@ samplers.
   the loop of `advance(branch, {})` and `advance(branch, {token})` bit for
   bit, and also k calls with `max_tokens` 1 and a fresh one-token-per-call
   replay; `branchforge_llama_cpp_tests` checks this with `memcmp` on the
-  generated model. It is not guaranteed to equal one multi-token `advance` of
-  the same tokens: on the generated model, feeding the same tokens in other
-  chunks changed the logits by about 1e-7 (see the numerical contract).
+  generated model, and `branchforge_llama_cpp_validate` did on two real
+  models (see [Real-model validation runs](#real-model-validation-runs)). It
+  is not guaranteed to equal one multi-token `advance` of the same tokens:
+  feeding the same tokens in other chunks changed the logits by about 1e-7
+  on the generated model and by up to 0.66 on a real model.
 - With `unified_cache = true` this equality is not promised, as for
   `advance`; the tests then compare only token histories and draw counts.
 - A cancelled generation keeps none of the tokens it fed; there is no way
@@ -273,7 +275,10 @@ and top-p), every token chosen by a one-token generation must be the
 sampling kernel's choice on the branch's stored logits, in both cache
 modes, and in the per-sequence cache one call of 12 tokens must equal the
 one-token loop; the test fails if `min_p` below 1 never removes a token.
-These generation checks have run on the generated model only.
+These generation checks, and the validation program's checks of
+generation, asynchronous generation, cancellation and `min_p`, have also
+passed on two real models with per-sequence caches (see
+[Real-model validation runs](#real-model-validation-runs)).
 
 The contract covers `unified_cache = false` only. With per-sequence caches
 every advance check above, the randomized lifecycle test (8 seeds × 80
@@ -282,7 +287,9 @@ files listed under Measurements, in runs of the test program as it was
 before generation was added. The current program stops at its first
 failure and runs the unified cache first, so on these models it has to be
 run with `--cache=per-sequence` to reach the per-sequence checks (see
-[Validating a real model](#validating-a-real-model)).
+[Validating a real model](#validating-a-real-model)). Run that way, the
+current program passed on LFM2-350M (Q8_0) and SmolLM2-360M-Instruct (Q8_0)
+on 2026-12-06.
 
 **`unified_cache = true` is outside the contract and can return different
 logits.** The targeted checks above are bit-identical with it, but the
@@ -342,10 +349,14 @@ Not verified: the other 18 differing advances on the 8-bit file, real text
 rather than random token IDs, quantizations other than Q8_0 and F16, and any
 machine other than the one under Measurements.
 
-Not covered: different call schedules (on the generated model, feeding the
-same tokens in other chunks changes the logits by about 1e-7), more than one
-engine thread, other machines, compilers or llama.cpp builds, and models
-other than the two below. The generated model only reacts to roughly its last
+Not covered: different call schedules. Feeding the same tokens in other
+chunks changes the logits by about 1e-7 on the generated model and by up to
+0.66 on a real model (see
+[Real-model validation runs](#real-model-validation-runs)), so results
+depend on how an advance is split into calls. Also not covered: comparing
+one thread count with another (each run uses one count throughout), other
+machines, compilers or llama.cpp builds, and models other than those named
+on this page. The generated model only reacts to roughly its last
 30 tokens, so the tests keep prefixes whose influence they rely on under 24
 tokens.
 
@@ -386,7 +397,8 @@ The loop pays a sequence copy for every token, and with per-sequence caches
 that copy covers `context_tokens` cells per layer, so the gap grows with
 `context_tokens`. The generation itself pays one copy per call. These are
 tiny models whose per-token compute is small; the figures say nothing about
-generation speed with a real model, which was not measured.
+generation speed with a real model (for real models, see the loaded-machine
+figures under [Real-model validation runs](#real-model-validation-runs)).
 
 ### Real models
 
@@ -408,9 +420,10 @@ everything passed with per-sequence caches, peak resident size about 2.7 GB;
 the unified-cache result is given under the numerical contract. Controls:
 14.5 for a different continuation and 3.4 for a changed prefix token.
 
-Apart from the generation timing above, no performance measurement is made,
-and no performance advantage over llama.cpp's own sequence sharing is
-claimed.
+Apart from the generation timing above and the loaded-machine timings under
+[Real-model validation runs](#real-model-validation-runs), no performance
+measurement is made, and no performance advantage over llama.cpp's own
+sequence sharing or plain llama.cpp calls is claimed.
 
 ## Validating a real model
 
@@ -474,10 +487,106 @@ results say nothing about a real model.
 
 ### Real-model validation runs
 
-None yet. The validation program and the `min_p` checks have run only on the
-generated model. No real model has been run with sampling, asynchronous
-sampling, cancellation or `min_p`; the only real-model runs are the two
-advance-only runs under [Real models](#real-models).
+One local run per model on 2026-12-06, with per-sequence caches. Machine:
+Apple M2 Pro (10 cores, 16 GB), macOS 26.3.1 (25D2128), on mains power and
+**not idle** (other containers running, one-minute load average 4.3 to 4.9).
+Apple clang 17.0.0 (clang-1700.0.13.3), CMake 4.5.1, Release, llama.cpp
+`b12844` (`db1165480`). The model files are not distributed with Branchforge
+and not used in CI. Commands:
+
+```sh
+branchforge_llama_cpp_validate <model> --threads 1 --reps 9
+branchforge_llama_cpp_validate <model> --threads 4 --reps 9
+branchforge_llama_cpp_tests <model> --cache=per-sequence
+```
+
+The validation runs used `context_tokens` 1024, T = 32, 4 siblings and the
+built-in 585-character prompt. On both models, at 1 and at 4 threads, all
+five contract checks passed with the same counts:
+
+1. 17 logit vectors compared, all bit-identical; 38 other checks (histories,
+   controls, and 32 sampled tokens re-chosen by the kernel on the fresh
+   runtime's logits), none failed.
+2. 6 logit vectors bit-identical, 18 token and view checks passed (T = 32,
+   greedy, plain, and T 0.8 with top-k 40, top-p 0.95, `min_p` 0.05).
+3. 11 logit vectors bit-identical, 26 checks passed (async against sync,
+   cancel before start and after 17 of 32 tokens, then retry).
+4. 576 choices, every one the kernel's choice on the returned logits;
+   18 final logit vectors bit-identical.
+5. `engine_state_bytes` back to 0 after release.
+
+`branchforge_llama_cpp_tests --cache=per-sequence` (one thread, random token
+ids, `context_tokens` 1024) passed on both models.
+
+| SmolLM2-360M-Instruct | |
+|---|---|
+| File | `smollm2-360m-instruct-q8_0.gguf`, 386,404,992 bytes |
+| sha256 | `48ab3034d0dd401fbc721eb1df3217902fee7dab9078992d66431f09b7750201` |
+| Publisher repository | Hugging Face `HuggingFaceTB/SmolLM2-360M-Instruct-GGUF` |
+| Licence (as stated by the publisher) | Apache-2.0 |
+| Metadata | architecture `llama`, Q8_0, 361,821,120 parameters, vocabulary 49,152, training context 8192 |
+| Prompt | 120 tokens |
+| Contract checks 1-5, 1 and 4 threads | all PASS (counts above) |
+| `min_p` effect (check 4) | without top-k/top-p: tokens removed at 32 of 32 steps for every `min_p` from 0.02 to 0.5, choice changed at 15 to 23 steps; with top-k 40 and top-p 0.95: removed at 22 to 32 steps, choice changed at 2 to 8 |
+| Test suite, per-sequence | passed, 302 reference replays, 391 s; controls 5.26 (different continuation) and 2.02 (changed prefix token); `min_p` removed tokens at 40 of 60 choices |
+| Chunked prompt (16-token calls vs one call) | max logit difference 0.66, argmax unchanged |
+| Threads 1 vs 4 | 9 of 9 logit vectors bit-identical |
+| Peak resident (`/usr/bin/time -l`) | 2.26 GB (1 thread), 2.36 GB (4 threads), 2.57 GB (test suite) |
+
+| LFM2-350M | |
+|---|---|
+| File | `LFM2-350M-Q8_0.gguf`, 379,214,784 bytes |
+| sha256 | `b7bfeab6495a1ae3ae78811c1297df9f301b35261ff9580d42fb30dc4dc9034b` |
+| Publisher repository | Hugging Face `LiquidAI/LFM2-350M-GGUF` |
+| Licence (as stated by the publisher) | LFM Open License v1.0 |
+| Metadata | architecture `lfm2`, Q8_0, 354,483,968 parameters, vocabulary 65,536, training context 128,000 |
+| Prompt | 128 tokens |
+| Contract checks 1-5, 1 and 4 threads | all PASS (counts above) |
+| `min_p` effect (check 4) | without top-k/top-p: tokens removed at 32 of 32 steps for every `min_p` from 0.02 to 0.5, choice changed at 13 to 22 steps; with top-k 40 and top-p 0.95: removed at 16 to 32 steps, choice changed at 3 to 12 |
+| Test suite, per-sequence | passed, 300 reference replays, 333 s; controls 14.76 and 3.62; `min_p` removed tokens at 27 of 60 choices |
+| Chunked prompt (16-token calls vs one call) | max logit difference 0.20, argmax unchanged |
+| Threads 1 vs 4 | 9 of 9 logit vectors bit-identical |
+| Peak resident (`/usr/bin/time -l`) | 2.37 GB (1 thread), 2.30 GB (4 threads), 2.53 GB (test suite) |
+
+**Chunking.** Advancing the prompt in calls of 16 tokens instead of one call
+changed the logits by up to 0.66 on SmolLM2 and 0.20 on LFM2 (the highest-
+scoring token did not change for this one prompt). That is far larger than
+the 1e-7 seen on the generated model: on a real model, results depend on how
+an advance is split into calls. The numerical contract only promises equality
+for the same call schedule, and the checks above compare only that.
+
+**Thread count.** 1 and 4 threads gave bit-identical logits for the prompt
+and 8 one-token advances on both models (9 of 9 vectors). This is an
+observation for this prompt on this machine and build, not a promise; the
+contract compares runs with the same thread count only.
+
+**Timing, against raw llama.cpp.** Median of 9 runs, Branchforge / raw
+llama.cpp doing the same engine work (same decodes and one sequence copy, no
+sampling) in the same process. The machine was loaded, so these are
+loaded-machine figures and not a basis for any speed claim either way:
+
+| Model, threads | Prompt advance | 32-token generation | Fork + one-token advance |
+|---|---|---|---|
+| SmolLM2, 1 | 503.0 / 501.6 ms (1.00) | 417.1 / 406.9 ms (1.03) | 13.7 / 14.6 ms (0.94) |
+| SmolLM2, 4 | 141.8 / 142.9 ms (0.99) | 224.8 / 379.7 ms (0.59) | 25.2 / 13.2 ms (1.91) |
+| LFM2, 1 | 423.6 / 426.2 ms (0.99) | 336.4 / 312.7 ms (1.08) | 10.7 / 10.3 ms (1.04) |
+| LFM2, 4 | 108.0 / 108.1 ms (1.00) | 176.7 / 155.2 ms (1.14) | 6.0 / 5.6 ms (1.06) |
+
+At 1 thread the ratios were 0.94 to 1.08. The SmolLM2 4-thread ratios of 0.59
+and 1.91 point in opposite directions for closely related work and are taken
+as noise from the loaded machine, not as a result. The prompt logits of the
+raw calls were bit-identical to Branchforge's in every run.
+
+**Memory.** Peak resident size was about 2.2 to 2.6 GB in every run. The
+validation figure includes a second mapping of the model for the raw
+llama.cpp comparison. `/usr/bin/time` also reported a peak memory footprint
+of 9.3 GB for the SmolLM2 test suite (3.7 GB for LFM2); this was not
+investigated.
+
+Not run: other models, quantizations, prompts or context sizes; Linux or any
+other machine; GPU; the unified cache (beyond the earlier results under the
+numerical contract); repetition penalties (not implemented); any judgement
+of text quality. Timings on an idle machine remain to be measured.
 
 ## Limits
 
@@ -500,11 +609,11 @@ advance-only runs under [Real models](#real-models).
   caches it is small next to the engine's sequence copy, which covers
   `context_tokens` cells per layer.
 - No sliding-window component.
-- No real-model run with sampling, asynchronous sampling, cancellation or
-  `min_p`: these are tested only on the generated model. See
-  [Validating a real model](#validating-a-real-model) for the program that
-  checks them on a model file.
-- Tested in CI only with the generated random-weight LFM2 model, plus the two
-  local advance-only LFM2-350M runs described above.
+- Sampling, asynchronous sampling, cancellation and `min_p` have been run on
+  a real model only in the two local runs under
+  [Real-model validation runs](#real-model-validation-runs) (LFM2-350M and
+  SmolLM2-360M-Instruct, Q8_0, one machine, per-sequence caches).
+- Tested in CI only with the generated random-weight LFM2 model; the local
+  real-model runs are listed above.
 - `unified_cache = true` is not bit-reproducible and can return visibly
   different logits on a quantized model; see the numerical contract.
