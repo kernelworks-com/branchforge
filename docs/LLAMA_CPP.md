@@ -585,7 +585,7 @@ investigated.
 
 Not run: other models, quantizations, prompts or context sizes; Linux or any
 other machine; GPU; the unified cache (beyond the earlier results under the
-numerical contract); repetition penalties (not implemented); any judgement
+numerical contract); repetition penalties; any judgement
 of text quality. Timings on an idle machine remain to be measured.
 
 ## Limits
@@ -609,6 +609,11 @@ of text quality. Timings on an idle machine remain to be measured.
   caches it is small next to the engine's sequence copy, which covers
   `context_tokens` cells per layer.
 - No sliding-window component.
+- Repetition penalties use the same generation path as on the reference
+  model and read the branch's token history through the backend's state
+  view, which copies the whole history once per call. They are tested on
+  the reference model and on a test backend, not on llama.cpp: no test on
+  the generated model and no real-model run uses them.
 - Sampling, asynchronous sampling, cancellation and `min_p` have been run on
   a real model only in the two local runs under
   [Real-model validation runs](#real-model-validation-runs) (LFM2-350M and

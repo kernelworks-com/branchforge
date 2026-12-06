@@ -7,7 +7,10 @@
 // integer arithmetic plus a few correctly rounded binary64 operations (one
 // subtraction, one division, one multiplication and exact power-of-two
 // scalings), with no product feeding an addition, so floating-point
-// contraction cannot change a result. All definitions live in sampler.cpp so
+// contraction cannot change a result. The repetition penalties add one
+// multiplication or division, rounded to float before it is used, and one
+// subtraction of an exactly scaled integer, which a fused multiply-add
+// computes identically. All definitions live in sampler.cpp so
 // that the flags of code including this header cannot alter them. The results
 // assume the default floating-point environment: round to nearest, and no
 // flush-to-zero or denormals-are-zero mode.
@@ -69,14 +72,75 @@ enum class SamplingConfigError {
   MinP,
   // Vocabulary above kMaxSamplingVocabulary.
   Vocabulary,
+  // repeat_penalty NaN or outside [2^-8, 2^8].
+  RepeatPenalty,
+  // frequency_penalty NaN or outside [-256, 256].
+  FrequencyPenalty,
+  // presence_penalty NaN or outside [-256, 256].
+  PresencePenalty,
+  // penalty_last_n above kMaxPenaltyLastN.
+  PenaltyLastN,
   // A stop token not below the vocabulary size.
   StopToken,
 };
 
+// Largest penalty_last_n (2^20).
+inline constexpr std::uint32_t kMaxPenaltyLastN = std::uint32_t{1} << 20;
+
+// Checks the kernel's rules (temperature, top_p, min_p, vocabulary; the
+// rules sample_token applies), then the repetition penalty rules, then the
+// stop tokens. The penalty rules are checked whether or not the penalties
+// are in effect; sample_token ignores the penalty members.
 SamplingConfigError check_sampling_config(const SamplingConfig& config,
                                           std::size_t vocabulary) noexcept;
 bool valid_sampling_config(const SamplingConfig& config,
                            std::size_t vocabulary) noexcept;
+
+// --- Repetition penalties ----------------------------------------------------
+//
+// Applied by the runtime to a copy of the logits before sample_token, which
+// itself never looks at the penalty members.
+
+// The penalty rule of a valid configuration: repeat_penalty as it is, and
+// frequency_penalty and presence_penalty in units of 2^-32, truncated toward
+// zero: trunc(penalty * 2^32) (an exact scaling, then a truncating
+// conversion; |penalty * 2^32| <= 2^40).
+struct PenaltyRule {
+  double repeat = 1.0;
+  std::int64_t frequency_q32 = 0;
+  std::int64_t presence_q32 = 0;
+};
+
+PenaltyRule penalty_rule(const SamplingConfig& config) noexcept;
+
+// Whether a valid configuration changes any logit: penalty_last_n != 0 and
+// not (repeat_penalty == 1 and both truncated penalties 0). When false the
+// runtime passes the logits to sample_token unchanged and reads no history.
+bool penalties_active(const SamplingConfig& config) noexcept;
+
+// The penalized value of a logit whose token occurs `count` times in the
+// window (count <= kMaxPenaltyLastN). Returns `logit` unchanged when count
+// is 0 or the logit is not finite (by its bits: -inf, +inf, NaN). Otherwise,
+// with rp = rule.repeat and every step correctly rounded:
+//   x   = double(logit)
+//   x   = x <= 0 ? x * rp : x / rp
+//   y   = float(clamp(x, -FLT_MAX, FLT_MAX))
+//   z   = double(y) - double(count * frequency_q32 + presence_q32) * 2^-32
+//   out = float(clamp(z, -FLT_MAX, FLT_MAX))
+// where count * frequency_q32 + presence_q32 is exact 64-bit integer
+// arithmetic and the scaling by 2^-32 is exact. The rounding to float
+// between the two steps is part of the definition, so no product here can be
+// fused with the subtraction.
+float penalize_logit(float logit,
+                     std::uint32_t count,
+                     const PenaltyRule& rule) noexcept;
+
+// out[i] = penalize_logit(logits[i], counts[i], rule) for every i. The three
+// spans must have the same size; `out` must not overlap `logits` partially.
+void apply_penalties(std::span<const float> logits,
+                     std::span<const std::uint32_t> counts,
+                     const PenaltyRule& rule,
+                     std::span<float> out) noexcept;
 
 // Working memory of sample_token, kept between calls only to reuse its
 // allocations. Every call overwrites whatever it reads, so the contents left

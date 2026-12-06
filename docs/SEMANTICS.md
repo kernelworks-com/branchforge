@@ -182,10 +182,15 @@ never holds more operations than there are live branches.
 | `top_p` NaN or outside (0, 1] | `InvalidArgument` | unchanged | `test_validation` |
 | `min_p` NaN or outside [0, 1] (also with temperature 0 or `max_tokens` 0; a bad `top_p` is reported first) | `InvalidArgument` | unchanged | `test_validation`; `test_min_p_rules` in `tests/sampler_kernel_tests.cpp` |
 | `vocabulary_size` above 2^23 | `InvalidArgument` | unchanged | `test_validation` |
+| `repeat_penalty` NaN or outside [2^-8, 2^8] | `InvalidArgument` | unchanged | `test_runtime_validation`, `test_config_rules` in `tests/sampler_penalty_tests.cpp` |
+| `frequency_penalty` NaN or outside [-256, 256] | `InvalidArgument` | unchanged | `test_runtime_validation`, `test_config_rules` in `tests/sampler_penalty_tests.cpp` |
+| `presence_penalty` NaN or outside [-256, 256] | `InvalidArgument` | unchanged | `test_runtime_validation`, `test_config_rules` in `tests/sampler_penalty_tests.cpp` |
+| `penalty_last_n` above 2^20 (the four penalty rows also with `penalty_last_n` 0, temperature 0 or `max_tokens` 0; a bad `min_p` or vocabulary is reported first, a bad stop token after) | `InvalidArgument` | unchanged | `test_runtime_validation`, `test_config_rules` in `tests/sampler_penalty_tests.cpp` |
 | A stop token `>= vocabulary_size` | `InvalidToken` | unchanged | `test_validation` |
 | `max_tokens >= 1` on a model-backend state without logits (llama.cpp at position 0) | `InvalidArgument` | unchanged | `test_backend_streams_and_defaults`; `test_generation_stop_tokens_and_zero` in `tests/llama_cpp_tests.cpp` |
 | Position plus `max_tokens` would exceed `max_position`, even if a stop token would end the call earlier | `PositionLimit` | unchanged (checked before sampling) | `test_validation` |
 | Allocation fails or `Config::max_live_state_bytes` would be exceeded while feeding a token | `ResourceExhausted` | unchanged, including the sampling stream; a retry gives the identical result | `test_failure_atomicity`, `test_budget_failure_mid_generation`, `sweep_public_calls` in `tests/allocation_failure_tests.cpp` |
+| Allocation of the repetition-penalty buffers or history fails | `ResourceExhausted` | unchanged, including the sampling stream; a retry gives the identical result | `test_allocations` in `tests/sampler_penalty_tests.cpp` |
 | Logits from a model backend contain NaN or +inf, or no finite value | `InternalFailure` | unchanged, including the sampling stream | `test_backend_generation` |
 | Any other exception while computing | `InternalFailure` | unchanged | `test_backend_exceptions` in `tests/async_sampling_tests.cpp` (test backend) |
 
@@ -208,6 +213,28 @@ Token choice with `min_p` (the rule is in
 
 The tests named without a file are in `tests/sampler_kernel_tests.cpp`.
 
+Repetition penalties (the rule is in
+[How a token is chosen](REFERENCE.md#how-a-token-is-chosen)):
+
+| Behaviour | Test |
+|---|---|
+| Exact values: 2 / 2 = 1, -1 * 2 = -2, ±0 keep their sign, c = 3 with frequency 0.5 and presence 0.25 subtracts 1.75, negative penalties raise a logit, truncation (not rounding) to multiples of 2^-32, the rounding to float before the subtraction (a case where a fused multiply-add differs), `c * fq + pq` above 2^53, denormal logits, the clamp at ±FLT_MAX | `test_exact_values` |
+| -inf, +inf and NaN logits are copied unchanged; a masked (-inf) token is never chosen; NaN logits still fail | `test_exact_values`, `test_non_finite_logits`, `test_backend` |
+| The penalties are off for the defaults, `penalty_last_n` 0, and repeat 1 with both other penalties below 2^-32 | `test_active_rule` |
+| Generated rule and penalized-sampling cases equal golden digests and an independent literal implementation | `test_kernel_digests` |
+| Penalties that are on but change no logit give tokens, logits and states bit-identical to the same generation with them off | `test_neutral_active` |
+| A generation equals an oracle that scans the branch's whole history for its last n tokens, applies the rule literally and samples with the frozen 0.4.0 routine; randomized configurations, both storage modes, with and without the sliding window | `test_randomized_oracle` |
+| One call of 6 tokens equals 6 calls of 1, the oracle loop and the asynchronous call | `test_call_splitting` |
+| The window holds positions q - n + 1 .. q of a branch whose newest token is at q (q - n is out); prompt tokens fed by `advance` count | `test_window_edges`, `test_history_counts` |
+| A stop token is not counted | `test_stop_not_counted` |
+| A Clone child of a kept branch continues the parent's penalized generation; Split children equal the oracle over their inherited history | `test_forks_see_history` |
+| A retry after an injected failure or a cancellation at every token gives the identical generation | `test_retries` |
+| Golden digests of `sample_and_advance` with penalties on, including inexact repeat penalties | `test_generation_digest` |
+| The default configuration makes no extra allocation; every allocation of an active generation can fail with `ResourceExhausted` and no change | `test_allocations` |
+| Through the backend interface the history comes from the backend's state view, read once per active call and never while the penalties are off | `test_backend` |
+
+These tests are in `tests/sampler_penalty_tests.cpp`.
+
 ### `sample_and_advance_async(branch, config)`
 
 After the runtime check, the configuration is copied into the operation;
@@ -224,7 +251,7 @@ the call itself, with the same codes; no `SampleOperation` is created
 | Branch belongs to another runtime | call | `WrongRuntime` | unchanged | `test_submission_errors` |
 | Another call holds the branch, or an asynchronous advance or generation on it is Pending or Running | call | `Busy` | unchanged | `test_submission_errors`, `require_busy` in `tests/async_sampling_tests.cpp` |
 | Branch was kept or discarded | call | `StaleHandle` | unchanged | `test_submission_errors` |
-| `temperature`, `top_p`, `min_p` or `vocabulary_size` as for `sample_and_advance` | call | `InvalidArgument` | unchanged | `test_submission_errors` |
+| `temperature`, `top_p`, `min_p`, `vocabulary_size`, `repeat_penalty`, `frequency_penalty`, `presence_penalty` or `penalty_last_n` as for `sample_and_advance` | call | `InvalidArgument` | unchanged | `test_submission_errors`; `test_runtime_validation` in `tests/sampler_penalty_tests.cpp` |
 | A stop token `>= vocabulary_size` | call | `InvalidToken` | unchanged | `test_submission_errors` |
 | `max_tokens >= 1` on a model-backend state without logits | call | `InvalidArgument` | unchanged | `test_submission_errors` (test backend) |
 | Position plus `max_tokens` would exceed `max_position`, even if a stop token would end the generation earlier | call | `PositionLimit` | unchanged | `test_submission_errors` |

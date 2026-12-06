@@ -150,6 +150,22 @@ bool min_p_ok(double min_p) noexcept {
   return !is_nan(min_p) && min_p >= 0.0 && min_p <= 1.0;
 }
 
+bool repeat_penalty_ok(double penalty) noexcept {
+  return !is_nan(penalty) && penalty >= 0x1p-8 && penalty <= 0x1p8;
+}
+
+// frequency_penalty and presence_penalty.
+bool additive_penalty_ok(double penalty) noexcept {
+  return !is_nan(penalty) && penalty >= -256.0 && penalty <= 256.0;
+}
+
+// trunc(penalty * 2^32) for a penalty in [-256, 256]: the scaling is exact
+// and the product's magnitude at most 2^40, so the conversion truncates
+// toward zero and fits.
+std::int64_t penalty_q32(double penalty) noexcept {
+  return static_cast<std::int64_t>(penalty * 4294967296.0);
+}
+
 SamplingConfigError check_kernel_rules(const SamplingConfig& config,
                                        std::size_t vocabulary) noexcept {
   if (!temperature_ok(config.temperature)) {
@@ -593,6 +609,18 @@ SamplingConfigError check_sampling_config(const SamplingConfig& config,
   if (error != SamplingConfigError::None) {
     return error;
   }
+  if (!repeat_penalty_ok(config.repeat_penalty)) {
+    return SamplingConfigError::RepeatPenalty;
+  }
+  if (!additive_penalty_ok(config.frequency_penalty)) {
+    return SamplingConfigError::FrequencyPenalty;
+  }
+  if (!additive_penalty_ok(config.presence_penalty)) {
+    return SamplingConfigError::PresencePenalty;
+  }
+  if (config.penalty_last_n > kMaxPenaltyLastN) {
+    return SamplingConfigError::PenaltyLastN;
+  }
   for (const TokenId token : config.stop_tokens) {
     if (token >= vocabulary) {
       return SamplingConfigError::StopToken;
@@ -605,6 +633,54 @@ bool valid_sampling_config(const SamplingConfig& config,
                            std::size_t vocabulary) noexcept {
   return check_sampling_config(config, vocabulary) ==
          SamplingConfigError::None;
+}
+
+PenaltyRule penalty_rule(const SamplingConfig& config) noexcept {
+  return PenaltyRule{config.repeat_penalty,
+                     penalty_q32(config.frequency_penalty),
+                     penalty_q32(config.presence_penalty)};
+}
+
+bool penalties_active(const SamplingConfig& config) noexcept {
+  if (config.penalty_last_n == 0) {
+    return false;
+  }
+  const PenaltyRule rule = penalty_rule(config);
+  return !(rule.repeat == 1.0 && rule.frequency_q32 == 0 &&
+           rule.presence_q32 == 0);
+}
+
+float penalize_logit(float logit,
+                     std::uint32_t count,
+                     const PenaltyRule& rule) noexcept {
+  if (count == 0 || !is_finite_bits(std::bit_cast<std::uint32_t>(logit))) {
+    return logit;
+  }
+  constexpr double kFloatMax = 0x1.fffffep127;
+  double x = static_cast<double>(logit);
+  x = x <= 0.0 ? x * rule.repeat : x / rule.repeat;
+  // Rounded to float before the subtraction: part of the definition, and
+  // what keeps the product from being fused with the subtraction below.
+  const float y = static_cast<float>(std::clamp(x, -kFloatMax, kFloatMax));
+  // |count * frequency_q32| <= 2^20 * 2^40 and |presence_q32| <= 2^40, so
+  // the sum fits. Its conversion to double may round (above 2^53); the
+  // scaling by 2^-32 is exact, so a fused multiply-add gives the same z.
+  const std::int64_t units =
+      static_cast<std::int64_t>(count) * rule.frequency_q32 + rule.presence_q32;
+  const double z =
+      static_cast<double>(y) - static_cast<double>(units) * 0x1p-32;
+  return static_cast<float>(std::clamp(z, -kFloatMax, kFloatMax));
+}
+
+void apply_penalties(std::span<const float> logits,
+                     std::span<const std::uint32_t> counts,
+                     const PenaltyRule& rule,
+                     std::span<float> out) noexcept {
+  const std::size_t size =
+      std::min({logits.size(), counts.size(), out.size()});
+  for (std::size_t i = 0; i < size; ++i) {
+    out[i] = penalize_logit(logits[i], counts[i], rule);
+  }
 }
 
 std::uint64_t weight_q40(double y) noexcept {
