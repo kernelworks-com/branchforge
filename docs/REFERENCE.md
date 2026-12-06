@@ -159,12 +159,25 @@ auto generated = runtime.sample_and_advance(branch.value(), sampling);
 
 | `SamplingConfig` field | Default | Meaning |
 |---|---|---|
-| `temperature` | 1.0 | 0 (or -0) is greedy decoding: the largest logit, lowest token ID on ties; `top_k`, `top_p` and `min_p` are then ignored (but still validated). Otherwise it must be positive and finite, and `1.4426950408889634 / temperature` must be finite. |
+| `temperature` | 1.0 | 0 (or -0) is greedy decoding: the largest logit after the repetition penalties, lowest token ID on ties; `top_k`, `top_p` and `min_p` are then ignored (but still validated), while the repetition penalties still apply. Otherwise it must be positive and finite, and `1.4426950408889634 / temperature` must be finite. |
 | `top_k` | 0 | Keep only the k most likely tokens; 0 turns top-k off. |
 | `top_p` | 1.0 | Keep the smallest set of most likely tokens whose weight reaches this fraction of the total; must be in (0, 1], and 1 turns top-p off. |
 | `max_tokens` | 1 | Most tokens one call feeds. 0 is legal: nothing is drawn and the current logits are returned. |
 | `stop_tokens` | empty | A sampled token in this list ends the call. It is reported in `SampleResult::stop_token` and not fed. |
 | `min_p` | 0.0 | After top-k and top-p, keep only the tokens whose weight is at least this fraction of the largest weight; must be in [0, 1], and 0 (or -0) turns min-p off. Values below 2^-32 also turn it off (see [How a token is chosen](#how-a-token-is-chosen)). 1 keeps only the tokens whose weight equals the largest. |
+| `repeat_penalty` | 1.0 | For every token that occurs in the penalty window, divide a positive logit by this value and multiply a zero or negative one by it, once however often the token occurs. Must be in [2^-8, 2^8]; values below 1 favour repeated tokens. |
+| `frequency_penalty` | 0.0 | Subtract this value times the token's number of occurrences in the window. Must be in [-256, 256]; negative values favour repeated tokens. |
+| `presence_penalty` | 0.0 | Subtract this value once from every token that occurs in the window. Must be in [-256, 256]; negative values favour repeated tokens. |
+| `penalty_last_n` | 64 | The window: the branch's last `penalty_last_n` tokens. At most 2^20; 0 turns the three penalties off. |
+
+The repetition penalties are off, and cost nothing, when `penalty_last_n` is
+0 or when `repeat_penalty` is 1 and `frequency_penalty` and
+`presence_penalty` are both below 2^-32 in magnitude; the defaults are off.
+The window holds the last `penalty_last_n` tokens of the branch: its history
+before the call (prompt tokens fed by `advance` count exactly like sampled
+ones, and a forked branch inherits the history of its snapshot) followed by
+the tokens this call has fed so far. A stop token is not fed and so never
+counted. The exact rule is in [How a token is chosen](#how-a-token-is-chosen).
 
 `SampleResult` holds the branch `position` after the call, the fed `tokens`,
 the optional `stop_token`, and the `logits` at that position (the values
@@ -181,7 +194,10 @@ Rules:
   generation does not depend on how it is split into calls: one call with
   `max_tokens` 16 equals 16 calls with `max_tokens` 1. The tests check this
   bit for bit on the reference model in both storage modes, with and without
-  a window, and on the llama.cpp backend with per-sequence caches.
+  a window, and on the llama.cpp backend with per-sequence caches. With
+  repetition penalties the loop applies them to the returned logits over
+  the branch's history, and the same holds (checked on the reference model
+  and on a test backend).
 - **All or nothing.** On any error the branch's position, state, sampling
   stream and the live `memory_stats()` figures are unchanged, and repeating
   the call gives the identical result. Tokens chosen before the failure are
@@ -205,13 +221,18 @@ Errors, in the order they are checked:
 | `top_p` NaN or outside (0, 1] | `InvalidArgument` |
 | `min_p` NaN or outside [0, 1] | `InvalidArgument` |
 | `Config::vocabulary_size` above 2^23 | `InvalidArgument` |
+| `repeat_penalty` NaN or outside [2^-8, 2^8] | `InvalidArgument` |
+| `frequency_penalty` NaN or outside [-256, 256] | `InvalidArgument` |
+| `presence_penalty` NaN or outside [-256, 256] | `InvalidArgument` |
+| `penalty_last_n` above 2^20 | `InvalidArgument` |
 | A stop token `>= vocabulary_size` | `InvalidToken` |
 | `max_tokens >= 1` on a backend state with no logits (a llama.cpp branch at position 0) | `InvalidArgument` |
 | `position + max_tokens > max_position` | `PositionLimit` |
 | Allocation fails or `max_live_state_bytes` would be exceeded | `ResourceExhausted` |
 | Logits contain NaN or +inf, have no finite value, or have the wrong length | `InternalFailure` |
 
-The configuration checks run even when `max_tokens` is 0. The reference
+The configuration checks run even when `max_tokens` is 0, and the penalty
+checks also when `penalty_last_n` is 0 and under greedy decoding. The reference
 model's logits are always finite, so the last row can only come from a model
 backend.
 
@@ -277,31 +298,72 @@ It is implemented in [`src/sampler.cpp`](../src/sampler.cpp):
 1. The random value of draw `i` of stream `(seed, stream_id)` is a
    Philox4x32-10 block keyed by `seed`, with `i` and `stream_id` in the
    counter.
-2. NaN or +inf in the logits is an error; -inf logits have weight zero.
-3. With temperature 0 the largest logit wins, lowest ID on ties.
-4. Otherwise each token's weight is an integer approximation of
+2. Repetition penalties, when they are on (see the `SamplingConfig` table),
+   apply to a copy of the logits. Let `c` be the number of occurrences of a
+   token among the last `penalty_last_n` tokens of the branch, `rp` the
+   `repeat_penalty`, and `fq = trunc(frequency_penalty * 2^32)` and
+   `pq = trunc(presence_penalty * 2^32)` as 64-bit integers (an exact
+   scaling, then truncation toward zero). Every token with `c > 0` whose
+   logit `l` is finite becomes `out`, each step correctly rounded:
+
+   ```text
+   x   = double(l)
+   x   = (x <= 0) ? x * rp : x / rp
+   y   = float(clamp(x, -FLT_MAX, FLT_MAX))
+   z   = double(y) - double(c * fq + pq) * 2^-32
+   out = float(clamp(z, -FLT_MAX, FLT_MAX))
+   ```
+
+   `c * fq + pq` is exact integer arithmetic (at most about 2^61 in
+   magnitude) and the scaling by 2^-32 is exact. So the repeat penalty
+   applies once per token whatever its count, the presence penalty once,
+   and the frequency penalty `c` times. The rounding of `y` to float before
+   the subtraction is part of the rule: a fused multiply-add of
+   `x * rp - penalty` could round differently, and the narrowing keeps
+   compilers that contract floating-point expressions from changing a
+   result. Logits of tokens with `c = 0`, and -inf, +inf and NaN logits,
+   are copied unchanged, so a NaN or +inf still fails in step 3 and a token
+   masked with -inf stays masked. Penalties apply under greedy decoding too.
+3. NaN or +inf in the logits is an error; -inf logits have weight zero.
+4. With temperature 0 the largest logit wins, lowest ID on ties.
+5. Otherwise each token's weight is an integer approximation of
    `2^40 * exp((logit - max_logit) / temperature)`, computed from fixed
    tables with integer arithmetic. A token whose exact weight would be below
    2^-40 of the largest gets weight zero and is never chosen.
-5. Tokens are ranked by logit (descending, -0 equal to +0), then by ID
+6. Tokens are ranked by logit (descending, -0 equal to +0), then by ID
    (ascending). Top-k keeps the first k of that ranking. Top-p then keeps the
    shortest prefix of the remaining ranking whose weight sum reaches
    `ceil(total * floor(top_p * 2^32) / 2^32)`, and always at least one token.
    `total` is the weight sum of the tokens top-k kept.
-6. Min-p then keeps, of the tokens top-p kept, those whose weight is at least
+7. Min-p then keeps, of the tokens top-p kept, those whose weight is at least
    `floor(min_p * 2^32) * 2^8`. The largest weight is exactly 2^40, so this is
    `min_p` times the largest weight, rounded down to a multiple of 2^8. A
    `min_p` below 2^-32 gives 0, which keeps every token, the same as
    `min_p` 0; the token with the largest weight is always kept. Top-p's cut
    is found before min-p removes anything, so min-p never changes which
    tokens top-p keeps, only removes some of them.
-7. The chosen token is the first kept token, in ascending ID order, whose
+8. The chosen token is the first kept token, in ascending ID order, whose
    running weight sum exceeds `floor(r * total / 2^64)`, where `r` is the
    64-bit random value and `total` the weight sum of the tokens kept by the
    last step.
 
-The filters run in the order temperature, top-k, top-p, min-p, and every
-choice uses exactly one draw whichever are on. Min-p is applied after
+The steps run in the order repetition penalties, temperature, top-k, top-p,
+min-p, and every choice uses exactly one draw whichever are on.
+
+The repetition penalties have the same definition as llama.cpp's
+`penalties` sampler: the repeat penalty once per token (divide a positive
+logit, multiply a negative one), the frequency penalty times the count and
+the presence penalty once, over a window of the last n tokens; here that
+window is the branch's history, prompt tokens included. Results are not
+bit-identical with llama.cpp, which computes in float with its own order of
+operations and keeps its window as its own record of the tokens passed to
+it. Hugging Face transformers' `repetition_penalty` applies the same
+divide-or-multiply rule to every token that occurs anywhere in the sequence,
+with no window. OpenAI-style penalties that count only the generated tokens,
+not the prompt, are not offered: every token in the window counts, however
+it was fed.
+
+Min-p is applied after
 temperature, as Hugging Face transformers does, so the temperature changes
 which tokens it keeps; llama.cpp's default sampler order applies min-p
 before temperature, so the same `min_p` can keep a different set there at
@@ -329,12 +391,21 @@ Top-p does not sort the candidates: it sums their weights in a 4096-bucket
 histogram of the ranking and sorts only the few tokens left after refining
 the bucket that holds the cut. Top-k up to 4096 keeps a bounded heap. These
 change only the speed: the kept set and the chosen token follow the rules
-above exactly, as in 0.4.0. With `min_p` off (0, or below 2^-32) every
-result equals 0.4.0's; the tests check this against a frozen copy of the
-0.4.0 routine. One `sample_and_advance` call reuses its working
+above exactly, as in 0.4.0. With `min_p` off (0, or below 2^-32) and the
+repetition penalties off every result equals 0.4.0's; the tests check this
+against a frozen copy of the 0.4.0 routine. One `sample_and_advance` call reuses its working
 memory for every token: at most 12 bytes per vocabulary entry plus 96 KiB,
 about 1.6 MiB at 131,072 tokens. Measured costs per sampled token are in
 [the benchmark page](BENCHMARKS.md#sampling-kernel-timing).
+
+The repetition penalties cost nothing while they are off. While they are
+on, a call with `max_tokens` of at least 1 reads the branch's history once
+before its first token (on the reference model only the last
+`penalty_last_n` tokens; on a model backend through its state view, which
+for llama.cpp copies the whole token history), allocates 8 bytes per
+vocabulary entry (counts and a penalized copy of the logits) plus up to 8
+bytes per window entry, and copies every sampled token's logits once. Their speed
+has not been measured.
 
 ## Sampling streams and fork modes
 
@@ -441,8 +512,8 @@ any other call while one is outstanding; a discard during an advance returns
 `Busy`. A synchronous `advance` or `sample_and_advance` cannot be cancelled,
 and cancellation never interrupts work inside one llama.cpp chunk or token
 decode. A cancelled generation keeps none of its tokens. There are no device
-leases, waiting backpressure, or device memory yet. Further sampling methods
-(such as min-p or repetition penalties),
+leases, waiting backpressure, or device memory yet. Further sampling
+methods (repetition penalties that count only generated tokens, for example),
 a sliding window on the llama.cpp backend, finer-grained recurrent deltas,
 checkpoint/replay, eviction policies, real-model benchmarks, packaging of the
 llama.cpp adapter, and GPU backends remain future work.

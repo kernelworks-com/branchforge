@@ -59,7 +59,7 @@ shows error handling, branching, inspection, and cleanup. See the
 ## What works today
 
 - Independent branches over token history, recurrent state, position, and RNG state.
-- A synchronous sampler (greedy, temperature, top-k, top-p, min-p, stop tokens) with a
+- A synchronous sampler (greedy, temperature, top-k, top-p, min-p, penalties, stop tokens) with a
   sampling stream per branch, chosen at fork. Its token choice is integer-based;
   the same toy-model samples are checked on Linux x86-64 and arm64 and on macOS
   arm64 ([details](docs/REFERENCE.md#sampling)).
