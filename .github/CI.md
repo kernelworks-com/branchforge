@@ -23,6 +23,13 @@ installed demo. The three
 Release jobs then build a second tree with `BRANCHFORGE_BACKEND_LLAMA_CPP=ON`
 and run CTest there, including `branchforge_llama_cpp_tests`; llama.cpp is
 fetched shallowly at the commit pinned in `cmake/BranchforgeLlamaCpp.cmake`.
+Finally they run `scripts/check_install.py --from-build build-llama`: it
+installs that tree without rebuilding it, checks the installed `llama_cpp`
+package component (adapter, header, llama.cpp archives and licence notices,
+and no llama.cpp headers or CMake files), builds and runs a consumer that uses
+`find_package(branchforge ... COMPONENTS llama_cpp)` on the generated test
+model from a relocated copy of the prefix, and checks that the default install
+from the earlier step rejects the component at configure time.
 Neither sanitizer job builds the llama.cpp backend.
 
 The ThreadSanitizer job is separate from the test matrix. It lowers the
@@ -135,5 +142,17 @@ To reproduce the install check of a Release job:
 
 ```sh
 python3 scripts/check_install.py --workdir build-install-check \
+  --compiler g++-13 --cxx-flags="-Wall -Wextra -Wpedantic -Werror"
+```
+
+and of the `llama_cpp` component, after building `build-llama` with
+`-DBUILD_TESTING=ON` as in that job (without `--default-prefix`, the script
+builds and installs its own default install for the rejection check):
+
+```sh
+python3 scripts/check_install.py --workdir build-install-check-llama \
+  --from-build build-llama \
+  --llama-model build-llama/llama_cpp_model/lfm2-dense.gguf \
+  --default-prefix build-install-check/prefix \
   --compiler g++-13 --cxx-flags="-Wall -Wextra -Wpedantic -Werror"
 ```

@@ -49,6 +49,23 @@ add `.repeat_penalty`, `.frequency_penalty`, `.presence_penalty` and
   `--threads N`; the defaults are unchanged. It now checks `min_p`
   generations on the llama.cpp backend.
 
+- The experimental llama.cpp backend can be installed. A build with
+  `-DBRANCHFORGE_BACKEND_LLAMA_CPP=ON` installs it as the optional
+  `llama_cpp` component of the CMake package: request it with
+  `find_package(branchforge ... COMPONENTS llama_cpp)` and link
+  `branchforge::llama_cpp`. The install adds `branchforge/llama_cpp.hpp`, the
+  adapter library, llama.cpp's four static libraries in a private
+  `lib/branchforge/llama.cpp/` directory and llama.cpp's licence notices; it
+  adds no llama.cpp headers or CMake files. Static and CPU only. On x86-64
+  the libraries need AVX2, FMA, F16C and BMI2; they are not
+  position-independent unless built with
+  `CMAKE_POSITION_INDEPENDENT_CODE=ON`; build the program with the same
+  compiler, and do not link a second copy of llama.cpp or ggml into it.
+  Installs without the backend are unchanged and reject the component. The
+  release bundles still ship without the backend.
+  `scripts/check_install.py --from-build` checks such an install, and CI
+  runs it on the jobs that build the backend.
+
 ### Changed
 
 - `docs/LLAMA_CPP.md` records validation runs on two real models

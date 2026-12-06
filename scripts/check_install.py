@@ -8,6 +8,17 @@ find_package(branchforge CONFIG REQUIRED) and checks sample_and_advance
 against the public one-token loop; confirm that a request for a
 different minor version is rejected; run the installed branchforge_demo.
 
+With --from-build, checks the llama_cpp package component instead: installs
+an existing build tree configured with -DBRANCHFORGE_BACKEND_LLAMA_CPP=ON
+(nothing is rebuilt) into <workdir>/prefix; checks the adapter, header,
+llama.cpp archives and licence notices are installed and no llama.cpp or ggml
+header or CMake file is; copies the prefix to a path containing a space;
+configures, builds and runs a consumer that uses
+find_package(branchforge CONFIG REQUIRED COMPONENTS llama_cpp) on the model
+given with --llama-model; checks that the component stays unloaded unless
+requested, and that requesting it from an install without the backend fails
+at configure time.
+
 Needs only Python's standard library, CMake and a C++20 compiler. Nothing is
 installed outside the work directory. Exits non-zero on any failure.
 """
@@ -173,6 +184,239 @@ int main() {
 }
 '''
 
+LLAMA_CONSUMER_CMAKE = '''cmake_minimum_required(VERSION 3.20)
+project(branchforge_llama_consumer LANGUAGES CXX)
+find_package(branchforge ${BRANCHFORGE_REQUEST} CONFIG REQUIRED COMPONENTS llama_cpp)
+add_executable(consumer main.cpp)
+target_link_libraries(consumer PRIVATE branchforge::llama_cpp)
+'''
+
+# The package without the component: the adapter target must not be loaded.
+LLAMA_UNREQUESTED_CMAKE = '''cmake_minimum_required(VERSION 3.20)
+project(branchforge_llama_unrequested LANGUAGES CXX)
+find_package(branchforge ${BRANCHFORGE_REQUEST} CONFIG REQUIRED)
+if(NOT TARGET branchforge::branchforge OR TARGET branchforge::llama_cpp)
+  message(FATAL_ERROR "llama_cpp targets loaded without being requested")
+endif()
+'''
+
+LLAMA_CONSUMER_MAIN = '''#include <branchforge/branchforge.hpp>
+#include <branchforge/llama_cpp.hpp>
+
+#include <array>
+#include <cstddef>
+#include <iostream>
+#include <utility>
+
+namespace bf = branchforge;
+
+int main(int argc, char** argv) {
+  if (argc != 2) return 1;
+  bf::LlamaCppConfig config;
+  config.model_path = argv[1];
+  config.context_tokens = 64;
+  config.max_states = 4;
+  auto created = bf::create_llama_cpp_runtime(std::move(config));
+  if (!created) {
+    std::cerr << created.error().message << '\\n';
+    return 2;
+  }
+  bf::Runtime runtime = std::move(created).value();
+  const std::size_t vocabulary = runtime.config().vocabulary_size;
+  if (vocabulary < 3) return 3;
+  auto root = runtime.root_snapshot();
+  if (!root) return 4;
+  auto forked = runtime.fork(root.value());
+  if (!forked) return 5;
+  bf::Branch branch = std::move(forked).value();
+  const std::array<bf::TokenId, 2> tokens{1, 2};
+  auto advanced = runtime.advance(branch, tokens);
+  if (!advanced || advanced.value().position != 2 ||
+      advanced.value().logits.size() != vocabulary) return 6;
+  // Greedy choice: the largest logit, lowest id on ties.
+  const auto& z = advanced.value().logits;
+  bf::TokenId best = 0;
+  for (bf::TokenId t = 1; t < z.size(); ++t) {
+    if (z[t] > z[best]) best = t;
+  }
+  bf::SamplingConfig greedy;
+  greedy.temperature = 0.0;
+  greedy.max_tokens = 1;
+  auto sampled = runtime.sample_and_advance(branch, greedy);
+  if (!sampled || sampled.value().position != 3 ||
+      sampled.value().tokens.size() != 1 || sampled.value().tokens[0] != best ||
+      sampled.value().logits.size() != vocabulary) return 7;
+  auto view = runtime.inspect(branch);
+  if (!view || view.value().position != 3) return 8;
+  std::cout << "llama consumer ok vocabulary=" << vocabulary << '\\n';
+  return 0;
+}
+'''
+
+
+def check_manifest(build, prefix):
+    """Returns the installed files; rejects files outside the prefix and
+    private or hidden files."""
+    manifest = [Path(line) for line in
+                (build / 'install_manifest.txt').read_text().splitlines() if line]
+    forbidden = {'agents.md', 'agent.md', 'plan.md'}
+    for path in manifest:
+        if not path.is_relative_to(prefix):
+            raise RuntimeError(f'installed file outside the prefix: {path}')
+        parts = [part.lower() for part in path.relative_to(prefix).parts]
+        if forbidden.intersection(parts) or any(p.startswith('.') for p in parts):
+            raise RuntimeError(f'private or hidden file was installed: {path}')
+    return manifest
+
+
+def package_libdir(prefix):
+    libdirs = [d for d in ('lib', 'lib64') if (prefix / d / 'cmake/branchforge').is_dir()]
+    if len(libdirs) != 1:
+        raise RuntimeError('expected exactly one lib*/cmake/branchforge directory')
+    return Path(libdirs[0])
+
+
+def base_expected(libdir, demo_name):
+    package_dir = libdir / 'cmake/branchforge'
+    return [
+        'include/branchforge/branchforge.hpp',
+        'include/branchforge/version.hpp',
+        package_dir / 'branchforgeConfig.cmake',
+        package_dir / 'branchforgeConfigVersion.cmake',
+        package_dir / 'branchforgeTargets.cmake',
+        Path('bin') / demo_name,
+        'share/doc/branchforge/LICENSE',
+        'share/doc/branchforge/README.md',
+        'share/doc/branchforge/CHANGELOG.md',
+        'share/doc/branchforge/docs/BUILDING.md',
+        'share/doc/branchforge/docs/SEMANTICS.md',
+    ]
+
+
+def require_files(prefix, expected):
+    missing = [str(item) for item in expected if not (prefix / item).is_file()]
+    if missing:
+        raise RuntimeError('missing installed files: ' + ', '.join(missing))
+
+
+def read_cache(build):
+    cache = {}
+    for line in (build / 'CMakeCache.txt').read_text().splitlines():
+        match = re.match(r'([A-Za-z0-9_]+):[A-Z]+=(.*)$', line)
+        if match:
+            cache[match.group(1)] = match.group(2)
+    return cache
+
+
+def check_llama_component(args, source, work, major, minor, version):
+    """The --from-build mode: the llama_cpp package component."""
+    build = args.from_build.resolve()
+    if args.llama_model is None:
+        raise RuntimeError('--from-build needs --llama-model')
+    model = args.llama_model.resolve()
+    if not model.is_file():
+        raise RuntimeError(f'--llama-model {model} is not a file')
+    if not (build / 'CMakeCache.txt').is_file():
+        raise RuntimeError(f'--from-build {build} is not a CMake build tree')
+    cache = read_cache(build)
+    if cache.get('BRANCHFORGE_BACKEND_LLAMA_CPP', '').upper() not in ('ON', 'TRUE', '1'):
+        raise RuntimeError(f'{build} was not configured with '
+                           '-DBRANCHFORGE_BACKEND_LLAMA_CPP=ON')
+    # The consumer must use the build's compiler and standard library.
+    compiler = args.compiler or cache.get('CMAKE_CXX_COMPILER', 'c++')
+    common = [f'-DCMAKE_CXX_COMPILER={compiler}',
+              f'-DCMAKE_CXX_FLAGS={args.cxx_flags}']
+    request = f'-DBRANCHFORGE_REQUEST={major}.{minor}'
+
+    # Installs the existing build; nothing is compiled. A multi-config build
+    # tree is installed in its Release configuration.
+    prefix = work / 'prefix'
+    config = ['--config', 'Release'] if cache.get('CMAKE_CONFIGURATION_TYPES') else []
+    run(args.cmake, '--install', build, '--prefix', prefix, *config)
+    manifest = check_manifest(build, prefix)
+
+    libdir = package_libdir(prefix)
+    demo_name = 'branchforge_demo.exe' if sys.platform == 'win32' else 'branchforge_demo'
+    lib_prefix, lib_suffix = ('', '.lib') if sys.platform == 'win32' else ('lib', '.a')
+    package_dir = libdir / 'cmake/branchforge'
+    archive_dir = libdir / 'branchforge/llama.cpp'
+    notices = Path('share/doc/branchforge/third_party/llama.cpp')
+    llama_files = [
+        'include/branchforge/llama_cpp.hpp',
+        libdir / f'{lib_prefix}branchforge_llama_cpp{lib_suffix}',
+        package_dir / 'branchforgeLlamaCppTargets.cmake',
+        package_dir / 'branchforgeLlamaCppDeps.cmake',
+        notices / 'LICENSE',
+        notices / 'NOTICES',
+    ] + [archive_dir / f'{lib_prefix}{name}{lib_suffix}'
+         for name in ('llama', 'ggml', 'ggml-cpu', 'ggml-base')]
+    require_files(prefix, base_expected(libdir, demo_name) + llama_files)
+    notice_text = (prefix / notices / 'NOTICES').read_text()
+    for holder in ('Mozilla Foundation', 'Jeffrey Quesnelle and Bowen Peng'):
+        if holder not in notice_text:
+            raise RuntimeError(f'NOTICES lacks the notice of {holder}')
+
+    # Only Branchforge's own headers and CMake files are installed: no
+    # llama.cpp or ggml header, CMake package or pkg-config file.
+    own_headers = {'branchforge.hpp', 'llama_cpp.hpp', 'version.hpp'}
+    for path in manifest:
+        relative = path.relative_to(prefix)
+        if relative.suffix in ('.h', '.hpp') and (
+                relative.parts[:2] != ('include', 'branchforge') or
+                relative.name not in own_headers):
+            raise RuntimeError(f'third-party header was installed: {relative}')
+        if 'pkgconfig' in relative.parts or (
+                'cmake' in relative.parts and 'branchforge' not in relative.parts):
+            raise RuntimeError(f'third-party package file was installed: {relative}')
+    installed_bytes = sum(path.stat().st_size for path in manifest)
+
+    relocated = work / 'relocated prefix'
+    shutil.copytree(prefix, relocated, symlinks=True)
+
+    consumer = work / 'llama-consumer'
+    consumer.mkdir()
+    (consumer / 'CMakeLists.txt').write_text(LLAMA_CONSUMER_CMAKE)
+    (consumer / 'main.cpp').write_text(LLAMA_CONSUMER_MAIN)
+    consumer_build = work / 'llama-consumer-build'
+    run(args.cmake, '-S', consumer, '-B', consumer_build,
+        f'-DCMAKE_PREFIX_PATH={relocated}', request,
+        '-DCMAKE_BUILD_TYPE=Release', *common)
+    run(args.cmake, '--build', consumer_build, '--parallel', '2')
+    output = run(consumer_build / 'consumer', model)
+    if 'llama consumer ok' not in output:
+        raise RuntimeError(f'unexpected llama consumer output: {output!r}')
+
+    # Without COMPONENTS, the same install loads only branchforge::branchforge.
+    unrequested = work / 'llama-unrequested'
+    unrequested.mkdir()
+    (unrequested / 'CMakeLists.txt').write_text(LLAMA_UNREQUESTED_CMAKE)
+    run(args.cmake, '-S', unrequested, '-B', work / 'llama-unrequested-build',
+        f'-DCMAKE_PREFIX_PATH={relocated}', request, *common)
+
+    # An install without the backend must reject the component at configure
+    # time with a clear message.
+    if args.default_prefix is not None:
+        default_prefix = args.default_prefix.resolve()
+    else:
+        default_build, default_prefix = work / 'default-build', work / 'default-prefix'
+        run(args.cmake, '-S', source, '-B', default_build, '-DCMAKE_BUILD_TYPE=Release',
+            '-DBUILD_TESTING=OFF', '-DBRANCHFORGE_BUILD_BENCHMARKS=OFF', *common)
+        run(args.cmake, '--build', default_build, '--parallel', '2')
+        run(args.cmake, '--install', default_build, '--prefix', default_prefix)
+    default_package = default_prefix / package_libdir(default_prefix) / 'cmake/branchforge'
+    if (default_package / 'branchforgeLlamaCppTargets.cmake').exists():
+        raise RuntimeError(f'{default_prefix} has the llama_cpp component')
+    rejected = run(args.cmake, '-S', consumer, '-B', work / 'llama-consumer-rejected',
+                   f'-DCMAKE_PREFIX_PATH={default_prefix}', request, *common,
+                   expected=1)
+    if 'no llama_cpp component' not in rejected:
+        raise RuntimeError(f'unclear rejection of the llama_cpp component:\n{rejected}')
+
+    print(f'PASS: {len(manifest)} installed files ({installed_bytes} bytes) with the '
+          f'llama_cpp component; relocated CMake consumer built and ran a llama.cpp '
+          f'runtime against branchforge {version}; component not loaded unless '
+          'requested; install without the backend rejected the component')
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
@@ -184,10 +428,24 @@ def main():
                         help='new or empty directory for all outputs '
                              '(default: a fresh temporary directory)')
     parser.add_argument('--cmake', default='cmake')
-    parser.add_argument('--compiler', default='c++', help='C++ compiler')
+    parser.add_argument('--compiler',
+                        help='C++ compiler (default: c++, or with --from-build '
+                             'the compiler of that build)')
     parser.add_argument('--cxx-flags', default='',
                         help='CMAKE_CXX_FLAGS for the library and the consumer')
+    parser.add_argument('--from-build', type=Path, metavar='DIR',
+                        help='check the llama_cpp component by installing this '
+                             'existing build tree, configured with '
+                             '-DBRANCHFORGE_BACKEND_LLAMA_CPP=ON')
+    parser.add_argument('--llama-model', type=Path, metavar='GGUF',
+                        help='model for the llama_cpp consumer (with --from-build)')
+    parser.add_argument('--default-prefix', type=Path, metavar='DIR',
+                        help='with --from-build: an existing install without the '
+                             'backend for the rejection check (default: build and '
+                             'install one in the work directory)')
     args = parser.parse_args()
+    if args.from_build is None and (args.llama_model or args.default_prefix):
+        parser.error('--llama-model and --default-prefix need --from-build')
 
     source = args.source.resolve()
     if args.workdir is None:
@@ -201,45 +459,22 @@ def main():
     version = f'{major}.{minor}.{patch}'
     print(f'checking branchforge {version} install in {work}', flush=True)
 
+    if args.from_build is not None:
+        check_llama_component(args, source, work, major, minor, version)
+        return
+
     build, prefix = work / 'build', work / 'prefix'
-    common = [f'-DCMAKE_CXX_COMPILER={args.compiler}',
+    common = [f'-DCMAKE_CXX_COMPILER={args.compiler or "c++"}',
               f'-DCMAKE_CXX_FLAGS={args.cxx_flags}']
     run(args.cmake, '-S', source, '-B', build, '-DCMAKE_BUILD_TYPE=Release',
         '-DBUILD_TESTING=OFF', *common)
     run(args.cmake, '--build', build, '--parallel', '2')
     run(args.cmake, '--install', build, '--prefix', prefix)
 
-    manifest = [Path(line) for line in
-                (build / 'install_manifest.txt').read_text().splitlines() if line]
-    forbidden = {'agents.md', 'agent.md', 'plan.md'}
-    for path in manifest:
-        if not path.is_relative_to(prefix):
-            raise RuntimeError(f'installed file outside the prefix: {path}')
-        parts = [part.lower() for part in path.relative_to(prefix).parts]
-        if forbidden.intersection(parts) or any(p.startswith('.') for p in parts):
-            raise RuntimeError(f'private or hidden file was installed: {path}')
-
-    libdirs = [d for d in ('lib', 'lib64') if (prefix / d / 'cmake/branchforge').is_dir()]
-    if len(libdirs) != 1:
-        raise RuntimeError('expected exactly one lib*/cmake/branchforge directory')
-    package_dir = Path(libdirs[0]) / 'cmake/branchforge'
+    manifest = check_manifest(build, prefix)
+    libdir = package_libdir(prefix)
     demo_name = 'branchforge_demo.exe' if sys.platform == 'win32' else 'branchforge_demo'
-    expected = [
-        'include/branchforge/branchforge.hpp',
-        'include/branchforge/version.hpp',
-        package_dir / 'branchforgeConfig.cmake',
-        package_dir / 'branchforgeConfigVersion.cmake',
-        package_dir / 'branchforgeTargets.cmake',
-        Path('bin') / demo_name,
-        'share/doc/branchforge/LICENSE',
-        'share/doc/branchforge/README.md',
-        'share/doc/branchforge/CHANGELOG.md',
-        'share/doc/branchforge/docs/BUILDING.md',
-        'share/doc/branchforge/docs/SEMANTICS.md',
-    ]
-    missing = [str(item) for item in expected if not (prefix / item).is_file()]
-    if missing:
-        raise RuntimeError('missing installed files: ' + ', '.join(missing))
+    require_files(prefix, base_expected(libdir, demo_name))
 
     # A copied prefix whose path contains a space catches absolute build or
     # source paths leaking into the exported package files.

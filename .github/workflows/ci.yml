@@ -94,6 +94,18 @@ jobs:
       - name: Test with the llama.cpp backend
         if: matrix.llama
         run: ctest --test-dir build-llama --output-on-failure --no-tests=error
+      # Installs the build-llama tree (nothing is rebuilt) and checks the
+      # llama_cpp package component with a consumer on the generated test
+      # model; the default install from the install check above serves as the
+      # install without the backend.
+      - name: Verify install of the llama_cpp package component
+        if: matrix.llama && matrix.mode == 'Release'
+        run: >-
+          python3 scripts/check_install.py --workdir install-check-llama
+          --from-build build-llama
+          --llama-model build-llama/llama_cpp_model/lfm2-dense.gguf
+          --default-prefix install-check/prefix
+          --compiler "${{ matrix.compiler }}" --cxx-flags="${{ matrix.flags }}"
   # ThreadSanitizer on the reference-model tests. A separate job, not a matrix
   # row, so the four test rows keep their check names and this check can stay
   # out of the required set until it has been green three times. It is not

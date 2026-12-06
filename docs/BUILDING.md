@@ -76,6 +76,53 @@ version. `#include <branchforge/version.hpp>` provides
 `python3 scripts/check_install.py --workdir build-install-check`; on macOS,
 pass the `-isystem` flag shown above with `--cxx-flags` if you need it.
 
+## Install with the llama.cpp backend
+
+The experimental [llama.cpp backend](LLAMA_CPP.md) is off by default. A build
+configured with `-DBRANCHFORGE_BACKEND_LLAMA_CPP=ON` (CMake 3.28 or newer;
+fetches llama.cpp) also installs it as the optional `llama_cpp` component of
+the same CMake package:
+
+```sh
+cmake -S . -B build-llama -DCMAKE_BUILD_TYPE=Release -DBRANCHFORGE_BACKEND_LLAMA_CPP=ON
+cmake --build build-llama --parallel 4
+cmake --install build-llama --prefix "$HOME/.local/branchforge-llama"
+```
+
+Besides the files above, that install holds `include/branchforge/llama_cpp.hpp`,
+the adapter library `libbranchforge_llama_cpp.a` next to `libbranchforge.a`
+(in `lib/`, or `lib64/` on some Linux systems), the four llama.cpp static
+libraries it needs in the private directory `lib/branchforge/llama.cpp/`
+(`libllama.a`, `libggml.a`, `libggml-cpu.a`, `libggml-base.a`), and
+llama.cpp's licence notices in `share/doc/branchforge/third_party/llama.cpp/`.
+No llama.cpp header or CMake package is installed: the Branchforge header
+exposes no llama.cpp types. On macOS arm64 the install is about 10 MB.
+
+Request the component and link its target:
+
+```cmake
+find_package(branchforge 0.6 CONFIG REQUIRED COMPONENTS llama_cpp)
+add_executable(app main.cpp)
+target_link_libraries(app PRIVATE branchforge::llama_cpp)
+```
+
+```cpp
+#include <branchforge/llama_cpp.hpp>
+
+branchforge::LlamaCppConfig config;
+config.model_path = "model.gguf";
+auto runtime = branchforge::create_llama_cpp_runtime(config);
+```
+
+`branchforge::llama_cpp` brings `branchforge::branchforge` and the llama.cpp
+libraries with it, in link order. Without `COMPONENTS llama_cpp` the package
+loads only `branchforge::branchforge`. An install built without the backend
+fails the request at configure time with a message saying so. Build your
+program with the same compiler and C++ standard library as the install, and
+read the [install limits](LLAMA_CPP.md#installed-package) before shipping it.
+To check such an install end to end, see `--from-build` in
+`python3 scripts/check_install.py --help`.
+
 ## Report a build issue
 
 Include your operating system, compiler and CMake versions, the command you ran,

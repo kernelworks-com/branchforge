@@ -38,4 +38,5 @@ and always start as a draft. Nothing is published until a maintainer does it.
 
 The binary bundles contain a static library built with each runner's default
 compiler; they make no ABI promise and are intended for evaluation of the CPU
-reference runtime.
+reference runtime. They are built without the llama.cpp backend, so they do
+not contain its `llama_cpp` package component.
