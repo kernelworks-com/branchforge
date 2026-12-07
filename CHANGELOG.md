@@ -7,10 +7,14 @@ package accepts only requests for the same major and minor version.
 
 ## [Unreleased]
 
-`SamplingConfig` has four new members, so code built against 0.6.0 must be
-rebuilt, and code that names every member in a designated initializer must
-add `.repeat_penalty`, `.frequency_penalty`, `.presence_penalty` and
-`.penalty_last_n`.
+## [0.7.0] - 2026-12-07
+
+Repetition penalties, a validation tool for real models and an installable
+llama.cpp backend. `SamplingConfig` has four new members, so code built
+against 0.6.0 must be rebuilt, code that names every member in a designated
+initializer must add `.repeat_penalty`, `.frequency_penalty`,
+`.presence_penalty` and `.penalty_last_n`, and `find_package` requests must
+ask for `0.7`.
 
 ### Added
 
@@ -48,7 +52,6 @@ add `.repeat_penalty`, `.frequency_penalty`, `.presence_penalty` and
 - `branchforge_llama_cpp_tests` takes `--cache=per-sequence|unified|both` and
   `--threads N`; the defaults are unchanged. It now checks `min_p`
   generations on the llama.cpp backend.
-
 - The experimental llama.cpp backend can be installed. A build with
   `-DBRANCHFORGE_BACKEND_LLAMA_CPP=ON` installs it as the optional
   `llama_cpp` component of the CMake package: request it with
@@ -375,7 +378,8 @@ cancellation.
   runs it with `--quick` as a smoke test. Method, one recorded run and its
   limits are in `docs/BENCHMARKS.md`.
 
-[Unreleased]: https://github.com/kernelworks-com/branchforge/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/kernelworks-com/branchforge/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/kernelworks-com/branchforge/releases/tag/v0.7.0
 [0.6.0]: https://github.com/kernelworks-com/branchforge/releases/tag/v0.6.0
 [0.5.0]: https://github.com/kernelworks-com/branchforge/releases/tag/v0.5.0
 [0.4.1]: https://github.com/kernelworks-com/branchforge/releases/tag/v0.4.1
