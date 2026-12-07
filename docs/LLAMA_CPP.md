@@ -55,7 +55,7 @@ notices of individual source files compiled into those libraries in
 `share/doc/branchforge/third_party/llama.cpp/`. No llama.cpp header and none
 of llama.cpp's CMake or pkg-config files are installed. A program requests the
 component with
-`find_package(branchforge 0.6 CONFIG REQUIRED COMPONENTS llama_cpp)` and links
+`find_package(branchforge 0.7 CONFIG REQUIRED COMPONENTS llama_cpp)` and links
 `branchforge::llama_cpp`, which brings the llama.cpp libraries and the system
 libraries they need (threads, `libm`, and `libdl` on Linux), each library
 listed before the ones it depends on. See [build help](BUILDING.md#install-with-the-llamacpp-backend)
