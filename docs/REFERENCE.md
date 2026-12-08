@@ -521,7 +521,7 @@ with the llama.cpp adapter, and GPU backends remain future work.
 
 Concurrent use is tested by running calls from several threads. CI runs the
 reference-model tests under ThreadSanitizer on Ubuntu 24.04 with Clang 18,
-each up to three times; that job is new and not yet a required check (see
+each up to three times; that job is a required check on `main` (see
 [CI details](../.github/CI.md)). That job skips the allocation-failure
 sweeps and the other checks that need the test allocation tracker, which
 does not work under ThreadSanitizer; they run in the other CI jobs. Local
