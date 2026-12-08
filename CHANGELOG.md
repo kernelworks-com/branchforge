@@ -7,6 +7,11 @@ package accepts only requests for the same major and minor version.
 
 ## [Unreleased]
 
+### Changed
+
+- The ThreadSanitizer CI job is now a required check on `main`, together
+  with the four test jobs; a failure in any of them blocks a merge.
+
 ## [0.7.0] - 2026-12-07
 
 Repetition penalties, a validation tool for real models and an installable

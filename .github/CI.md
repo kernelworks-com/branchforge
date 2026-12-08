@@ -12,7 +12,7 @@ other jobs.
 | Ubuntu 24.04 | Clang 18 | Debug, address and undefined-behavior sanitizers; any report fails the test |
 | macOS 15 | Apple Clang | Release, warnings as errors |
 | Ubuntu 24.04 arm64 | GCC 13 | Release, warnings as errors |
-| Ubuntu 24.04 | Clang 18 | RelWithDebInfo, ThreadSanitizer, warnings as errors; any report fails the test; not yet a required check |
+| Ubuntu 24.04 | Clang 18 | RelWithDebInfo, ThreadSanitizer, warnings as errors; any report fails the test |
 
 All jobs build the portable CPU implementation and run CTest. The three Release
 jobs also run `scripts/check_install.py`: it installs into a temporary prefix,
@@ -65,9 +65,8 @@ job can see is therefore possible, and a clean local run does not predict a
 clean Linux run.
 
 The job is not marked `continue-on-error`: a report or a failed step shows it
-red. It is kept out of the required checks until it has passed three times;
-until then a failure does not block a merge, but it should be read before
-merging. Source delivery depends only on the four test jobs. No GPU or serving
+red. It is a required check on `main`, like the four test jobs, so a failure
+blocks a merge. Source delivery depends only on the four test jobs. No GPU or serving
 engine is tested. Actions are pinned to immutable revisions; repository access is
 read-only and checkout credentials are not persisted. Tests must exist to pass.
 CTest includes `branchforge_benchmark --quick` only as a smoke test of the
@@ -93,10 +92,10 @@ repeated, with the jobs that depend on it, by "Re-run failed jobs". Only that
 final job has write access. See [releasing](../docs/RELEASING.md).
 
 The workflow becomes active when pushed to a GitHub repository with Actions
-enabled. Configure branch protection to require the four test jobs before
-merging. Add the ThreadSanitizer job (`ubuntu-24.04 / clang++-18 /
-ThreadSanitizer`) to the required checks once it has been green three times.
-That repository setting is separate from this workflow file.
+enabled. Branch protection on `main` requires the four test jobs and the
+ThreadSanitizer job (`ubuntu-24.04 / clang++-18 / ThreadSanitizer`) before
+merging. That repository setting is separate from this workflow file; a
+fork has to configure its own.
 
 To reproduce a job locally with the appropriate compiler installed:
 
