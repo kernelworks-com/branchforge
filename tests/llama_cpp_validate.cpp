@@ -32,13 +32,12 @@
 #include "branchforge/llama_cpp.hpp"
 #include "llama_cpp_min_p.hpp"
 #include "llama_cpp_testing.hpp"
+#include "llama_cpp_tools.hpp"
 #include "sampler.hpp"
 #include "test_support.hpp"
 
 #include <build-info.h>
 #include <llama.h>
-
-#include <sys/resource.h>
 
 #include <algorithm>
 #include <chrono>
@@ -81,6 +80,8 @@ using branchforge::TestHooks;
 using branchforge::TokenId;
 using branchforge::detail::draw_value;
 using branchforge::detail::sample_token;
+using branchforge_llama_tools::peak_resident_mib;
+using branchforge_llama_tools::RawEngine;
 using branchforge_test::require;
 using branchforge_test::same_bits;
 using branchforge_test::same_view;
@@ -244,19 +245,7 @@ Runtime fresh_runtime(int threads = g_options.threads) {
 }
 
 Tokens tokenize(const std::string& text, bool add_special) {
-  const llama_vocab* vocab = llama_model_get_vocab(g_model);
-  std::vector<llama_token> tokens(text.size() + 16);
-  int count = llama_tokenize(vocab, text.c_str(), static_cast<int>(text.size()),
-                             tokens.data(), static_cast<int>(tokens.size()),
-                             add_special, false);
-  if (count < 0) {
-    tokens.resize(static_cast<std::size_t>(-count));
-    count = llama_tokenize(vocab, text.c_str(), static_cast<int>(text.size()),
-                           tokens.data(), static_cast<int>(tokens.size()),
-                           add_special, false);
-  }
-  require(count > 0, "the model's tokenizer returned no tokens");
-  return Tokens(tokens.begin(), tokens.begin() + count);
+  return branchforge_llama_tools::tokenize(g_model, text, add_special);
 }
 
 Logits advance(const Runtime& runtime, Branch& branch, const Tokens& tokens,
@@ -700,83 +689,6 @@ void report_threads(const Tokens& prompt, const Tokens& continuation) {
             << Tally::format(worst) << ", argmax changed " << changed << '\n';
 }
 
-// Raw llama.cpp on the same model file: one context with two per-sequence
-// caches of `context` cells, batches of min(context, 512) tokens, the same
-// thread count and settings as the adapter.
-class RawEngine {
- public:
-  RawEngine() {
-    llama_context_params params = llama_context_default_params();
-    batch_tokens_ = std::min<std::uint32_t>(g_options.context, 512);
-    params.n_ctx = g_options.context * 2;
-    params.n_batch = batch_tokens_;
-    params.n_ubatch = batch_tokens_;
-    params.n_seq_max = 2;
-    params.n_threads = g_options.threads;
-    params.n_threads_batch = g_options.threads;
-    params.kv_unified = false;
-    params.offload_kqv = false;
-    params.op_offload = false;
-    params.no_perf = true;
-    context_ = llama_init_from_model(g_model, params);
-    require(context_ != nullptr, "raw llama.cpp context");
-    memory_ = llama_get_memory(context_);
-    batch_ = llama_batch_ext_init(context_);
-    require(batch_ != nullptr, "raw llama.cpp batch");
-  }
-  RawEngine(const RawEngine&) = delete;
-  RawEngine& operator=(const RawEngine&) = delete;
-  ~RawEngine() {
-    llama_batch_ext_free(batch_);
-    llama_free(context_);
-  }
-
-  // Decodes `tokens` on `seq` from `position`, in chunks, logits for the
-  // last token only; returns them.
-  Logits decode(llama_seq_id seq, const Tokens& tokens, std::size_t position) {
-    std::int32_t last = -1;
-    for (std::size_t start = 0; start < tokens.size(); start += batch_tokens_) {
-      const std::size_t end = std::min(tokens.size(), start + batch_tokens_);
-      llama_batch_ext_clear(batch_);
-      for (std::size_t k = start; k < end; ++k) {
-        const std::int32_t index = llama_batch_ext_add_token(batch_, seq, tokens[k]);
-        const auto pos = static_cast<llama_pos>(position + k);
-        const bool output = k + 1 == tokens.size();
-        require(index >= 0 && llama_batch_ext_set_pos(batch_, index, &pos) &&
-                    llama_batch_ext_set_output_logits(batch_, index, output),
-                "raw batch");
-        if (output) {
-          last = index;
-        }
-      }
-      require(llama_process(context_, LLAMA_PROCESS_TYPE_DECODE, batch_) == 0,
-              "raw llama_process");
-    }
-    const float* logits = llama_get_logits_ith(context_, last);
-    require(logits != nullptr, "raw logits");
-    return Logits(logits, logits + g_vocabulary);
-  }
-
-  void copy(llama_seq_id from, llama_seq_id to) {
-    llama_memory_seq_cp(memory_, from, to, -1, -1);
-  }
-  void remove(llama_seq_id seq) { llama_memory_seq_rm(memory_, seq, -1, -1); }
-
- private:
-  llama_context* context_ = nullptr;
-  llama_memory_t memory_ = nullptr;
-  llama_batch_ext* batch_ = nullptr;
-  std::uint32_t batch_tokens_ = 0;
-};
-
-double median_ms(std::vector<double> samples) {
-  std::sort(samples.begin(), samples.end());
-  const std::size_t middle = samples.size() / 2;
-  return samples.size() % 2 == 1
-             ? samples[middle]
-             : (samples[middle - 1] + samples[middle]) / 2.0;
-}
-
 // Runs `body` once untimed, then `reps` times, with `setup` and `teardown`
 // outside the timed part; returns the median in milliseconds.
 double time_median(const std::function<void()>& setup,
@@ -794,7 +706,7 @@ double time_median(const std::function<void()>& setup,
           std::chrono::duration<double, std::milli>(stop - start).count());
     }
   }
-  return median_ms(samples);
+  return branchforge_llama_tools::median(samples);
 }
 
 void timing_line(const std::string& name, double branchforge_ms, double raw_ms) {
@@ -809,7 +721,9 @@ void report_timings(const Tokens& prompt, const Tokens& continuation) {
   Runtime runtime = take(branchforge::create_llama_cpp_runtime(
                              runtime_config(4, g_options.threads)),
                          "timing runtime");
-  RawEngine raw;
+  // Raw llama.cpp on the same model file: two per-sequence caches of
+  // `context` cells, the same thread count and settings as the adapter.
+  RawEngine raw(g_model, g_options.context, 2, g_options.threads);
   const Snapshot root = take(runtime.root_snapshot(), "root");
 
   // Prompt advance from the root.
@@ -880,22 +794,8 @@ void report_timings(const Tokens& prompt, const Tokens& continuation) {
   timing_line("fork + first one-token advance", fork_bf, fork_raw);
 }
 
-double peak_resident_mib() {
-  rusage usage{};
-  getrusage(RUSAGE_SELF, &usage);
-#ifdef __APPLE__
-  return static_cast<double>(usage.ru_maxrss) / (1024.0 * 1024.0);  // bytes
-#else
-  return static_cast<double>(usage.ru_maxrss) / 1024.0;  // KiB
-#endif
-}
-
 std::string meta(const char* key) {
-  char buffer[256] = {};
-  if (llama_model_meta_val_str(g_model, key, buffer, sizeof(buffer)) < 0) {
-    return "(not set)";
-  }
-  return buffer;
+  return branchforge_llama_tools::meta(g_model, key);
 }
 
 bool parse_count(const std::string& text, long low, long high, long& out) {
