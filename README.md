@@ -9,8 +9,8 @@ discard each branch without changing the original state.
 It is for inference engineers exploring search, branching, and state ownership.
 **The default build is an experimental CPU toy backend.** You can test branch
 behavior today. An optional llama.cpp backend can load a GGUF model; it is
-tested in CI with a small random-weight model and has had one local run with a
-real 350M-parameter model.
+tested in CI with a small random-weight model and has been checked locally on
+two small real models.
 
 ## Try it
 
@@ -78,7 +78,11 @@ GPU backends are future work, and real-model validation so far is two local
 runs on one machine; the sliding window is not available on the llama.cpp
 backend. Branches do not merge, and application side effects are outside the
 snapshot. The [CPU benchmark](docs/BENCHMARKS.md) measures only the toy runtime's
-storage and lifecycle cost; no performance advantage is claimed for real models.
+storage and lifecycle cost. On two small real models on one laptop CPU,
+forking a kept prompt was 1.2 to 4.8 times faster than evaluating the prompt
+again for each continuation, with identical results, and within 13 % of plain
+llama.cpp doing the same work with its own sequence copy; Branchforge is not
+faster than llama.cpp ([measurements](docs/LLAMA_CPP.md#fork-versus-replay-results)).
 
 ## Tests and feedback
 

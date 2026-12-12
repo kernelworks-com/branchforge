@@ -7,6 +7,22 @@ package accepts only requests for the same major and minor version.
 
 ## [Unreleased]
 
+### Added
+
+- `branchforge_llama_cpp_benchmark`, built with the llama.cpp backend and
+  `BRANCHFORGE_BUILD_BENCHMARKS`: on a GGUF model it times N continuations
+  of T tokens from one P-token prompt four ways (Branchforge fork of a kept
+  prompt, Branchforge replay of the prompt per continuation, and plain
+  llama.cpp calls doing each of the two), checks that fork and replay give
+  the same tokens and bit-identical final logits, and can write the results
+  as Markdown. A smoke run on the generated test model is part of CTest.
+- `docs/LLAMA_CPP.md` records one run of that benchmark per model on two
+  real models on an Apple M2 Pro: forking a kept prompt was 1.2 to 4.8 times
+  faster than replaying the prompt for every continuation (2 or 8
+  continuations of 32 tokens from prompts of 128 to 2048 tokens), with
+  bit-identical results, and took 1.00 to 1.13 times as long as plain
+  llama.cpp calls doing the same engine work.
+
 ### Changed
 
 - The ThreadSanitizer CI job is now a required check on `main`, together
