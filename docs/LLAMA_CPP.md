@@ -640,6 +640,115 @@ other machine; GPU; the unified cache (beyond the earlier results under the
 numerical contract); repetition penalties; any judgement
 of text quality. Timings on an idle machine remain to be measured.
 
+## Fork versus replay benchmark
+
+`branchforge_llama_cpp_benchmark` measures what forking from a shared prompt
+saves on a GGUF model, compared with evaluating the prompt again for every
+continuation. It is built with the option ON and `BRANCHFORGE_BUILD_BENCHMARKS`
+(ON by default), with or without `BUILD_TESTING`, and is not installed:
+
+```sh
+build-llama/branchforge_llama_cpp_benchmark model.gguf [--prompt P[,P...]] \
+  [--continuations N[,N...]] [--tokens T] [--threads N] [--context N] \
+  [--reps N] [--arm fork|replay|raw-replay|raw-fork|all] [--markdown FILE]
+```
+
+Defaults: P = 512, N = 8, T = 32, 1 thread, 5 repetitions, all four arms.
+`--prompt` and `--continuations` take comma-separated lists; every
+combination is one cell. Each cell does the same logical work in four ways,
+N continuations of T tokens from one P-token prompt, with per-sequence
+caches only:
+
+| Arm | What one run does | Engine work |
+|---|---|---|
+| `fork` | root snapshot, one branch, `advance` of the whole prompt in one call, KEEP; then N times: `fork` of the kept snapshot with a seeded stream, `sample_and_advance` of T tokens, DISCARD | the prompt once; per continuation one sequence copy and T one-token decodes |
+| `replay` | N times: `fork` of the root snapshot with the same seeded stream, `advance` of the prompt, `sample_and_advance` of T tokens, DISCARD | per continuation the prompt, one sequence copy and T one-token decodes |
+| `raw-replay` | plain llama.cpp, one sequence: N times decode the prompt, then the recorded T tokens one per call, clear the sequence | per continuation the prompt and T one-token decodes, no copy |
+| `raw-fork` | plain llama.cpp: decode the prompt once into sequence 0; N times `llama_memory_seq_cp` 0 to 1, decode the recorded T tokens one per call, remove sequence 1 | the same as `fork` |
+
+`replay`/`fork` is what sharing the prompt saved; `fork`/`raw-fork` is
+Branchforge's overhead over the same engine work. The raw arms decode the
+prompt in chunks of `min(context_tokens, 512)` tokens, as the adapter does.
+
+- **Timing.** Wall time on a steady clock of one whole run of an arm (all N
+  continuations), from the start of the first continuation's work (the
+  prompt advance in `fork` and `raw-fork`) to the release of the last
+  sequence, snapshot or branch, so every run starts and ends with an empty
+  engine. Creating the root snapshot (and, in `fork`, the branch that
+  receives the prompt) is outside the timed part. Each arm runs once untimed per cell, then `--reps` times; the
+  order of the arms rotates from one repetition to the next. The output
+  gives the median, minimum and maximum per arm and cell, the two ratios
+  above, the prompt advance alone (inside the `fork` and `raw-fork` runs),
+  and, measured separately, a fork of the kept snapshot plus a one-token
+  generation next to a raw sequence copy plus a one-token decode.
+- **Same tokens.** Continuation i uses the stream (1000 + i, 0, 0) in both
+  Branchforge arms. `advance` draws nothing from a stream, so the `replay`
+  arm samples from the same draws as the `fork` arm. The raw arms decode the
+  tokens the `fork` arm sampled; when `fork` is not run in the same process,
+  they decode tokens re-sampled by the sampling kernel from raw llama.cpp
+  logits with the same streams (with all arms, that re-sampling is also run
+  once and its agreement with the `fork` arm's tokens is reported).
+- **Checks.** For every continuation the `fork` and `replay` arms must give
+  the same tokens and token history (prompt then the T tokens) and
+  bit-identical final logits (`memcmp`), every generation must reach T tokens,
+  and every timed repetition of a Branchforge arm must reproduce its untimed
+  run; otherwise the program exits with status 1. Whether the raw arms'
+  final logits are bit-identical to the `fork` arm's is reported but never
+  fails the run.
+- **Configuration.** `context_tokens` is one value for the whole run: by
+  default the smallest power of two, at least 256, that holds the largest
+  P + T. A smaller context is cheaper here because every advance and every
+  generation copies `context_tokens` cells per layer with per-sequence
+  caches. `--context` sets another value, at least the largest P + T.
+  `max_states` is 2, the most either Branchforge arm holds at once (the
+  kept snapshot and one branch, or the root snapshot and one branch), so the
+  Branchforge context has 3 sequences, `context_tokens × 3` cells. The raw
+  contexts have 1 sequence (`raw-replay`) and 2 (`raw-fork`). Sampling is
+  temperature 1 over the whole vocabulary, with no top-k, top-p, `min_p`,
+  penalties or stop tokens, so no generation ends early.
+- **Prompt.** A fixed English text tokenized by the model's own tokenizer
+  with its BOS handling, as in the validation program, repeated and cut to
+  exactly P tokens.
+- **Memory.** The `fork` arm reports `engine_state_bytes` with the kept
+  snapshot and one generated branch live, and the program prints the peak
+  resident size of the process at exit (`getrusage`). That figure covers
+  every arm run in the process, so run one arm per process with `--arm` to
+  compare arms. Without a raw arm only the model's vocabulary is loaded
+  beside the runtime, so a Branchforge-only run does not hold a second copy
+  of the weights.
+- **Output.** The header gives the model file name and size, its
+  architecture and name metadata, the llama.cpp build and commit, the CPU,
+  operating system, compiler, threads, context, `max_states` and
+  repetitions. `--markdown FILE` writes the header and a table with one row
+  per cell (P, N, T, threads, context, the four medians in milliseconds and
+  the two ratios), followed by a table of spreads and parts. The file names
+  the model by its file name only.
+
+What it does not show:
+
+- CPU only, one machine per run; per-sequence caches only, not the unified
+  cache or llama.cpp's own prefix sharing within one sequence.
+- The replay arms run their continuations one after another in one
+  sequence (`raw-replay`) or one branch (`replay`), so they need less cache
+  memory than holding N states at once; they are a time baseline, not a
+  memory one.
+- Sampling is done in the Branchforge arms only; the raw arms decode tokens
+  chosen beforehand. `fork`/`raw-fork` therefore includes the sampling
+  kernel's cost along with Branchforge's bookkeeping.
+- One prompt text, one sampling setting and no batched decoding of several
+  continuations in one call. It says nothing about text quality.
+
+A CTest entry, `branchforge_llama_cpp_benchmark_smoke`, runs all four arms
+and the equality check on the generated test model with tiny sizes; its
+timings mean nothing.
+
+### Fork versus replay results
+
+<!-- fork-vs-replay-results:begin -->
+No results are recorded yet. Measurements on an idle machine will be added
+here.
+<!-- fork-vs-replay-results:end -->
+
 ## Limits
 
 - Branchforge does not own, page or share the engine's memory. Sharing and

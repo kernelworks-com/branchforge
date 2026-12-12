@@ -70,8 +70,10 @@ blocks a merge. Source delivery depends only on the four test jobs. No GPU or se
 engine is tested. Actions are pinned to immutable revisions; repository access is
 read-only and checkout credentials are not persisted. Tests must exist to pass.
 CTest includes `branchforge_benchmark --quick` only as a smoke test of the
-benchmark and its cross-mode equality check; CI records no timings and checks
-no performance thresholds.
+benchmark and its cross-mode equality check, and, in the llama.cpp builds,
+`branchforge_llama_cpp_benchmark_smoke` as a smoke test of the fork versus
+replay benchmark and its equality check on the generated test model; CI
+records no timings and checks no performance thresholds.
 
 After every test job succeeds on `main`, source delivery creates a Git archive,
 checks with `scripts/check_source_archive.sh` that it contains no local

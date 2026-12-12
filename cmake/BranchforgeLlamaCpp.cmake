@@ -60,8 +60,13 @@ function(branchforge_add_llama_cpp)
   set(LLAMA_BUILD_APP OFF)
   set(LLAMA_TESTS_INSTALL OFF)
   set(LLAMA_TOOLS_INSTALL OFF)
-  # The common library is needed only by the test-model generator.
-  set(LLAMA_BUILD_COMMON ${BUILD_TESTING})
+  # The common library is needed only by the test-model generator and, for
+  # its build information, by the validation program and the benchmark.
+  if(BUILD_TESTING OR BRANCHFORGE_BUILD_BENCHMARKS)
+    set(LLAMA_BUILD_COMMON ON)
+  else()
+    set(LLAMA_BUILD_COMMON OFF)
+  endif()
 
   FetchContent_MakeAvailable(llama_cpp)
 
@@ -225,5 +230,35 @@ if(BUILD_TESTING)
         "existing file (${BRANCHFORGE_LLAMA_CPP_VALIDATION_MODEL}); no "
         "validation test is added")
     endif()
+  endif()
+endif()
+
+# Fork versus replay benchmark on a GGUF model; see docs/LLAMA_CPP.md. Built
+# but not installed, like branchforge_benchmark. It links llama.cpp's
+# build-info library to print the llama.cpp commit.
+if(BRANCHFORGE_BUILD_BENCHMARKS)
+  add_executable(branchforge_llama_cpp_benchmark benchmarks/llama_cpp_benchmark.cpp)
+  # The internal sampling kernel (src) re-samples tokens from raw llama.cpp
+  # logits when the fork arm does not run; tests holds the shared helpers.
+  target_include_directories(branchforge_llama_cpp_benchmark PRIVATE src tests)
+  target_link_libraries(branchforge_llama_cpp_benchmark
+    PRIVATE branchforge_llama_cpp llama llama-common-base Threads::Threads)
+  target_compile_definitions(branchforge_llama_cpp_benchmark PRIVATE
+    BRANCHFORGE_BENCHMARK_BUILD_TYPE="$<IF:$<CONFIG:>,none,$<CONFIG>>"
+  )
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(branchforge_llama_cpp_benchmark
+      PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
+  if(BUILD_TESTING)
+    add_dependencies(branchforge_llama_cpp_benchmark branchforge_llama_cpp_test_model)
+    # Smoke run on the generated model (vocabulary 128, training context 256):
+    # all four arms, two prompt lengths and two continuation counts, the
+    # fork-versus-replay equality check and the --markdown path. No timing is
+    # checked, and the figures say nothing about a real model.
+    add_test(NAME branchforge_llama_cpp_benchmark_smoke
+      COMMAND branchforge_llama_cpp_benchmark "${BRANCHFORGE_LLAMA_CPP_TEST_MODEL}"
+        --prompt 7,40 --continuations 1,3 --tokens 5 --reps 2 --threads 2
+        --markdown ${CMAKE_CURRENT_BINARY_DIR}/llama_cpp_benchmark_smoke.md)
   endif()
 endif()
