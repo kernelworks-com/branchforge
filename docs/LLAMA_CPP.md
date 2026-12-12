@@ -472,10 +472,12 @@ everything passed with per-sequence caches, peak resident size about 2.7 GB;
 the unified-cache result is given under the numerical contract. Controls:
 14.5 for a different continuation and 3.4 for a changed prefix token.
 
-Apart from the generation timing above and the loaded-machine timings under
-[Real-model validation runs](#real-model-validation-runs), no performance
-measurement is made, and no performance advantage over llama.cpp's own
-sequence sharing or plain llama.cpp calls is claimed.
+Apart from the generation timing above, the loaded-machine timings under
+[Real-model validation runs](#real-model-validation-runs) and the
+[fork versus replay results](#fork-versus-replay-results), no performance
+measurement is made. Those results show what sharing a prompt saved over
+evaluating it again; they show no advantage over llama.cpp's own sequence
+copy, which does the same engine work, and none is claimed.
 
 ## Validating a real model
 
@@ -638,7 +640,8 @@ investigated.
 Not run: other models, quantizations, prompts or context sizes; Linux or any
 other machine; GPU; the unified cache (beyond the earlier results under the
 numerical contract); repetition penalties; any judgement
-of text quality. Timings on an idle machine remain to be measured.
+of text quality. For timings without other workloads on the machine, see the
+[fork versus replay results](#fork-versus-replay-results).
 
 ## Fork versus replay benchmark
 
@@ -745,8 +748,107 @@ timings mean nothing.
 ### Fork versus replay results
 
 <!-- fork-vs-replay-results:begin -->
-No results are recorded yet. Measurements on an idle machine will be added
-here.
+One run per model on 2026-12-12. Machine: Apple M2 Pro (10 cores, 16 GB),
+macOS 26.3.1 (25D2128), Apple clang 17.0.0 (clang-1700.0.13.3), CMake 4.5.1,
+Release, llama.cpp `db1165480`. No containers or other heavy workloads were
+running, but the machine was in normal desktop use and nothing else was
+controlled: the one-minute load average read between runs was 2.0 to 5.1
+(which includes the benchmark's own threads), and the machine was on battery
+power when the runs ended. The models are the two files described under
+[Real-model validation runs](#real-model-validation-runs). Commands, per
+model:
+
+```sh
+branchforge_llama_cpp_benchmark <model> --prompt 128,512,2048 --continuations 2,8 --tokens 32 --threads 4 --context 4096 --reps 5
+branchforge_llama_cpp_benchmark <model> --prompt 512 --continuations 8 --tokens 32 --threads 1 --context 4096 --reps 5
+branchforge_llama_cpp_benchmark <model> --prompt 512 --continuations 8 --tokens 32 --threads 4 --context 4096 --reps 1 --arm <arm>
+```
+
+In all 14 cells the `fork` and `replay` arms gave equal tokens and
+bit-identical final logits for every continuation, every timed repetition
+reproduced its warm-up, and both raw arms' final logits were bit-identical
+to the `fork` arm's.
+
+Wall time for all N continuations of T = 32 tokens, median of 5 repetitions,
+in milliseconds, `context_tokens` 4096.
+
+SmolLM2-360M-Instruct Q8_0:
+
+| P | N | threads | fork | replay | raw replay | raw fork | replay/fork | fork/raw fork |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 128 | 2 | 4 | 571.2 | 705.1 | 662.0 | 537.0 | 1.23 | 1.06 |
+| 128 | 8 | 4 | 2112.0 | 3117.9 | 2881.5 | 1942.7 | 1.48 | 1.09 |
+| 512 | 2 | 4 | 1200.5 | 1853.5 | 1812.0 | 1167.3 | 1.54 | 1.03 |
+| 512 | 8 | 4 | 2952.1 | 7793.1 | 7261.8 | 2920.3 | 2.64 | 1.01 |
+| 2048 | 2 | 4 | 5143.0 | 9217.5 | 9014.9 | 5128.3 | 1.79 | 1.00 |
+| 2048 | 8 | 4 | 8430.3 | 36859.5 | 36563.8 | 8085.4 | 4.37 | 1.04 |
+| 512 | 8 | 1 | 7252.6 | 23652.0 | 23463.6 | 7125.4 | 3.26 | 1.02 |
+
+LFM2-350M Q8_0:
+
+| P | N | threads | fork | replay | raw replay | raw fork | replay/fork | fork/raw fork |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 128 | 2 | 4 | 468.5 | 566.3 | 514.8 | 420.3 | 1.21 | 1.11 |
+| 128 | 8 | 4 | 1580.5 | 2272.2 | 2057.2 | 1395.2 | 1.44 | 1.13 |
+| 512 | 2 | 4 | 819.1 | 1250.0 | 1198.9 | 771.1 | 1.53 | 1.06 |
+| 512 | 8 | 4 | 1979.4 | 5005.6 | 4801.9 | 1795.9 | 2.53 | 1.10 |
+| 2048 | 2 | 4 | 2448.1 | 4450.5 | 4399.2 | 2402.3 | 1.82 | 1.02 |
+| 2048 | 8 | 4 | 3766.4 | 17999.8 | 17576.0 | 3586.9 | 4.78 | 1.05 |
+| 512 | 8 | 1 | 6571.8 | 16966.0 | 16551.2 | 6400.2 | 2.58 | 1.03 |
+
+Parts, medians in milliseconds at 4 threads (the N = 8 cells):
+
+| Model | P | Prompt advance alone | Fork + one-token generation | Raw copy + one-token decode | `engine_state_bytes` (kept snapshot + one branch) |
+|---|---:|---:|---:|---:|---:|
+| SmolLM2 | 128 | 145.0 | 10.8 | 10.3 | 11,801,552 |
+| SmolLM2 | 512 | 639.2 | 13.8 | 13.0 | 43,268,048 |
+| SmolLM2 | 2048 | 4343.0 | 19.1 | 19.3 | 169,134,032 |
+| LFM2 | 128 | 106.4 | 6.9 | 6.1 | 3,707,128 |
+| LFM2 | 512 | 436.5 | 7.4 | 6.9 | 13,153,528 |
+| LFM2 | 2048 | 1988.3 | 8.6 | 7.9 | 50,939,128 |
+
+Peak resident size with one arm per process (P 512, N 8, 4 threads, one
+repetition, `/usr/bin/time -l`):
+
+| Model | fork | replay | raw replay | raw fork |
+|---|---:|---:|---:|---:|
+| SmolLM2 | 1.34 GB | 1.34 GB | 0.99 GB | 1.16 GB |
+| LFM2 | 0.99 GB | 0.99 GB | 0.87 GB | 0.93 GB |
+
+Reading the numbers:
+
+- **Sharing the prompt.** Forking a kept prompt was 1.2 to 4.8 times faster
+  than evaluating the prompt again for every continuation, with the same
+  tokens and logits. The gain grows with the prompt length and the number of
+  continuations: about 1.2 for a 128-token prompt and 2 continuations, 4.4
+  (SmolLM2) and 4.8 (LFM2) for a 2048-token prompt and 8 continuations.
+- **Against plain llama.cpp.** Branchforge's `fork` arm took 1.00 to 1.13
+  times as long as raw llama.cpp doing the same engine work with its own
+  sequence copy, and that figure includes Branchforge's token sampling,
+  which the raw arm does not do. The saving itself comes from llama.cpp's
+  sequence copy and is equally available to code that calls llama.cpp
+  directly (`raw replay` / `raw fork` is about the same ratio). Branchforge
+  adds snapshot and branch ownership, atomic advances and the numerical
+  contract on top; it is not faster than llama.cpp.
+- **A fork is not free.** A fork plus its first token cost 7 to 20 ms at 4
+  threads, against 0.8 to 2.1 ms per prompt token for evaluating a prompt
+  (0.1 to 4.3 s for the prompts here). With per-sequence caches every
+  generation copies `context_tokens` cells per layer, so a larger
+  `context_tokens` makes each fork dearer; only 4096 was measured.
+- **Memory.** The Branchforge arms held 3 engine sequences and peaked 0.12
+  to 0.35 GB above the one-sequence raw replay. Replay through Branchforge
+  used the same memory as fork, because the caches are allocated when the
+  context is created.
+- **Spread.** On LFM2 the fastest and slowest of the 5 repetitions were
+  within 6 % of each other in every 4-thread cell. On SmolLM2, which ran
+  first, they were up to 80 % apart in one arm of one cell (`raw fork`,
+  P 128, N 2) and up to 35 % in the others, so its ratios are less certain;
+  the medians of both models tell the same story.
+
+Not measured: other machines or operating systems, other models or
+quantizations, other values of `context_tokens`, T or sampling settings,
+more than 8 continuations, the unified cache, GPU, repetition penalties, or
+several continuations decoded in one batch.
 <!-- fork-vs-replay-results:end -->
 
 ## Limits
