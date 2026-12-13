@@ -22,6 +22,16 @@ package accepts only requests for the same major and minor version.
   continuations of 32 tokens from prompts of 128 to 2048 tokens), with
   bit-identical results, and took 1.00 to 1.13 times as long as plain
   llama.cpp calls doing the same engine work.
+- Tests of the repetition penalties on the llama.cpp backend, on the
+  generated test model in both cache modes: every penalized choice is
+  checked against the sampling kernel's choice on logits penalized by the
+  test itself over the history it keeps, including the history fed by
+  `advance`, forks, windows shorter than the history, one call versus
+  one-token calls, asynchronous generation and retries after a cancel.
+  `branchforge_llama_cpp_validate` has a sixth contract check that does the
+  same on a model file the user supplies and reports how often the
+  penalties changed the choice. CI runs it only in the smoke test on the
+  generated model; it has not been run on a real model.
 
 ### Changed
 

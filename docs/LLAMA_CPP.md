@@ -210,6 +210,24 @@ samplers.
   on the generated model and by up to 0.66 on a real model.
 - With `unified_cache = true` this equality is not promised, as for
   `advance`; the tests then compare only token histories and draw counts.
+- Repetition penalties work as on the reference model: the window starts
+  from the branch's token history, which the runtime reads through the
+  backend's state view, and continues with the tokens the call feeds.
+  `branchforge_llama_cpp_tests` checks on the generated model that every
+  penalized choice is the kernel's choice on the returned logits penalized
+  by the test itself over the history it kept (greedy and sampled, with
+  `repeat_penalty` below and above 1, negative frequency and presence
+  penalties, top-k, top-p and `min_p`, windows of 1 to 64 tokens). It also
+  checks that tokens fed by `advance` count, that a fork inherits its
+  snapshot's history, that only the last `penalty_last_n` tokens count,
+  also while the window slides during one call, that `penalty_last_n` 0 and
+  neutral values give exactly the unpenalized generation, that one call of
+  k tokens equals k calls of one token and the one-token loop (per-sequence
+  cache), and that an asynchronous penalized generation equals the
+  synchronous one, also when retried after a cancel. The test fails unless
+  the penalties change at least a quarter of the 60 one-token choices it
+  checks against the kernel's unpenalized choice; in a local macOS arm64
+  Release run they changed 24. They have not been run on a real model.
 - A cancelled generation keeps none of the tokens it fed; there is no way
   to stop one and keep its tokens.
 
@@ -330,7 +348,13 @@ one-token loop; the test fails if `min_p` below 1 never removes a token.
 These generation checks, and the validation program's checks of
 generation, asynchronous generation, cancellation and `min_p`, have also
 passed on two real models with per-sequence caches (see
-[Real-model validation runs](#real-model-validation-runs)).
+[Real-model validation runs](#real-model-validation-runs)). Checks of the
+repetition penalties were added later and have run only on the generated
+model: every token of a one-token generation must be the kernel's choice
+on the stored logits penalized by the test's own arithmetic over the
+history the test kept, in both cache modes, and in the per-sequence cache
+one call of 12 tokens must equal the one-token calls and the one-token
+loop with the same penalties (see [Generation](#generation)).
 
 The contract covers `unified_cache = false` only. With per-sequence caches
 every advance check above, the randomized lifecycle test (8 seeds × 80
@@ -522,6 +546,16 @@ with status 1 if any check failed:
    tokens that the other filters kept, and how often that changed the
    choice.
 5. `engine_state_bytes` returns to its baseline once everything is released.
+   It runs last, after check 6.
+6. Repetition penalties with five settings (greedy with `repeat_penalty`
+   1.1 over 64 tokens; greedy with frequency 0.5 and presence 1 over 16;
+   T 1 with `repeat_penalty` 0.9 and frequency and presence -0.5 over 32;
+   T 0.8 with top-k 40, top-p 0.95, `min_p` 0.05 and penalties 1.3, 0.3,
+   0.3 over 64; T 1 with 1.2, 0.2, 0.2 over 1024): every chosen token must
+   be the kernel's choice on the logits the branch returns, penalized by the
+   program itself over the history it keeps. For each setting it reports at
+   how many steps the penalties changed the choice against the kernel's
+   choice on the unpenalized logits with the same draw.
 
 Lines marked `REPORT-ONLY` are measurements and never fail the run: the
 prompt advanced in calls of 16 tokens versus one call; 1 thread versus
@@ -556,7 +590,9 @@ branchforge_llama_cpp_tests <model> --cache=per-sequence
 
 The validation runs used `context_tokens` 1024, T = 32, 4 siblings and the
 built-in 585-character prompt. On both models, at 1 and at 4 threads, all
-five contract checks passed with the same counts:
+five contract checks passed with the same counts (check 6, repetition
+penalties, was added to the program later and has not been run on a real
+model):
 
 1. 17 logit vectors compared, all bit-identical; 38 other checks (histories,
    controls, and 32 sampled tokens re-chosen by the kernel on the fresh
@@ -875,9 +911,10 @@ several continuations decoded in one batch.
 - No sliding-window component.
 - Repetition penalties use the same generation path as on the reference
   model and read the branch's token history through the backend's state
-  view, which copies the whole history once per call. They are tested on
-  the reference model and on a test backend, not on llama.cpp: no test on
-  the generated model and no real-model run uses them.
+  view, which copies the whole history once per call. On llama.cpp they are
+  tested only on the generated random-weight model (see
+  [Generation](#generation)); the validation program's check 6 has run
+  only on that model, and no real-model run has used them.
 - Sampling, asynchronous sampling, cancellation and `min_p` have been run on
   a real model only in the two local runs under
   [Real-model validation runs](#real-model-validation-runs) (LFM2-350M and
