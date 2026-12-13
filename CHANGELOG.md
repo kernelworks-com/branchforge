@@ -7,6 +7,13 @@ package accepts only requests for the same major and minor version.
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-13
+
+A benchmark of forking against replaying a prompt on the llama.cpp backend,
+with results on two real models, and tests of the repetition penalties on
+that backend. No API or behaviour change: code built against 0.7.0 works
+unchanged, and `find_package` requests for `0.7` are still accepted.
+
 ### Added
 
 - `branchforge_llama_cpp_benchmark`, built with the llama.cpp backend and
@@ -409,7 +416,8 @@ cancellation.
   runs it with `--quick` as a smoke test. Method, one recorded run and its
   limits are in `docs/BENCHMARKS.md`.
 
-[Unreleased]: https://github.com/kernelworks-com/branchforge/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/kernelworks-com/branchforge/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/kernelworks-com/branchforge/releases/tag/v0.7.1
 [0.7.0]: https://github.com/kernelworks-com/branchforge/releases/tag/v0.7.0
 [0.6.0]: https://github.com/kernelworks-com/branchforge/releases/tag/v0.6.0
 [0.5.0]: https://github.com/kernelworks-com/branchforge/releases/tag/v0.5.0
