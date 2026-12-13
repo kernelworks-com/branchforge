@@ -3,8 +3,9 @@
 //
 // The oracle here is written independently of src/: it scans a branch's whole
 // history (from inspect) for its last n tokens, counts them, applies the rule
-// of docs/REFERENCE.md literally, and samples the result with the frozen 0.4.0
-// routine (or, for min-p, which that routine lacks, with the kernel). The
+// of docs/REFERENCE.md literally (tests/penalty_oracle.hpp, shared with the
+// llama.cpp programs), and samples the result with the frozen 0.4.0 routine
+// (or, for min-p, which that routine lacks, with the kernel). The
 // golden constants were produced once by this implementation and must hold
 // unchanged on every compiler, architecture and storage mode; a mismatch is
 // never fixed by regenerating them for one platform. Run with --print to show
@@ -14,6 +15,7 @@
 
 #include "allocation_tracker.hpp"
 #include "backend.hpp"
+#include "penalty_oracle.hpp"
 #include "sampler.hpp"
 #include "sampler_reference_0_4.hpp"
 #include "test_support.hpp"
@@ -106,52 +108,10 @@ std::uint32_t bits_of(float value) { return std::bit_cast<std::uint32_t>(value);
 
 // --- The oracle -----------------------------------------------------------------
 
-constexpr double kFloatMax = 0x1.fffffep127;
-
-// trunc(penalty * 2^32), written with std::trunc rather than a conversion.
-std::int64_t units_of(double penalty) {
-  return static_cast<std::int64_t>(std::trunc(std::ldexp(penalty, 32)));
-}
-
-// The rule for one logit, literally.
-float literal_penalty(float logit,
-                      std::uint64_t count,
-                      const SamplingConfig& config) {
-  if (count == 0 || !std::isfinite(logit)) {
-    return logit;
-  }
-  double x = static_cast<double>(logit);
-  if (x <= 0.0) {
-    x = x * config.repeat_penalty;
-  } else {
-    x = x / config.repeat_penalty;
-  }
-  const float y = static_cast<float>(std::min(std::max(x, -kFloatMax), kFloatMax));
-  const std::int64_t units =
-      static_cast<std::int64_t>(count) * units_of(config.frequency_penalty) +
-      units_of(config.presence_penalty);
-  const double z = static_cast<double>(y) -
-                   std::ldexp(static_cast<double>(units), -32);
-  return static_cast<float>(std::min(std::max(z, -kFloatMax), kFloatMax));
-}
-
-// The logits after the penalties for a branch whose whole history is
-// `history`: counts over the last penalty_last_n tokens, found by scanning.
-std::vector<float> oracle_penalize(const std::vector<float>& logits,
-                                   const Tokens& history,
-                                   const SamplingConfig& config) {
-  std::vector<std::uint64_t> counts(logits.size(), 0);
-  const std::size_t n = config.penalty_last_n;
-  const std::size_t start = history.size() > n ? history.size() - n : 0;
-  for (std::size_t q = start; q < history.size(); ++q) {
-    ++counts.at(history[q]);
-  }
-  std::vector<float> out(logits.size());
-  for (std::size_t i = 0; i < logits.size(); ++i) {
-    out[i] = literal_penalty(logits[i], counts[i], config);
-  }
-  return out;
-}
+// The penalized logits come from penalty_oracle.hpp: the rule applied
+// literally, with the window found by scanning the branch's whole history.
+using branchforge_test::literal_penalty;
+using branchforge_test::oracle_penalize;
 
 // One token from penalized logits: the frozen 0.4.0 routine, or the kernel
 // when min-p is on.

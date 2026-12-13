@@ -23,7 +23,10 @@
 //   4. Sampling with top-k, top-p and several min_p values: every chosen
 //      token is the kernel's choice on the logits the branch returns.
 //   5. engine_state_bytes returns to its baseline once everything is
-//      released.
+//      released (run last, after check 6).
+//   6. Repetition penalties, with several settings: every chosen token is
+//      the kernel's choice on the returned logits penalized by the program
+//      itself over the branch's history (tests/penalty_oracle.hpp).
 // REPORT-ONLY lines are measurements, never failures: chunked versus one-call
 // advance, thread count 1 versus N, timings next to raw llama.cpp calls on
 // the same schedule in the same process, and peak resident memory.
@@ -33,6 +36,7 @@
 #include "llama_cpp_min_p.hpp"
 #include "llama_cpp_testing.hpp"
 #include "llama_cpp_tools.hpp"
+#include "penalty_oracle.hpp"
 #include "sampler.hpp"
 #include "test_support.hpp"
 
@@ -627,6 +631,83 @@ void check_filters(const Runtime& runtime, const Snapshot& kept,
              detail.str());
 }
 
+// --- 6. Repetition penalties on real logits. ----------------------------
+
+// One generation of T tokens per setting. The program keeps the branch's
+// history itself (the prompt, then each generated token), penalizes the
+// logits of a one-token replay on a fork of the kept prompt with its own
+// arithmetic, and checks each token against the kernel's choice on them with
+// the branch's draws. It also counts the steps at which the penalties changed
+// the choice, against the kernel's choice on the unpenalized logits with the
+// same draw. The prompt is longer than every window here except the largest,
+// so the windows slide.
+void check_penalties(const Runtime& runtime, const Snapshot& kept,
+                     const Tokens& prompt, const Logits& prompt_logits) {
+  const std::uint32_t count = g_options.tokens;
+  Tally tally;
+  std::ostringstream detail;
+  std::uint64_t seed = 4001;
+  std::size_t choices = 0;
+  for (const auto& [base, repeat, frequency, presence, last_n] :
+       std::vector<std::tuple<SamplingConfig, double, double, double, std::uint32_t>>{
+           {sampling(0.0, 0, 1.0, 0.0, count), 1.1, 0.0, 0.0, 64},
+           {sampling(0.0, 0, 1.0, 0.0, count), 1.0, 0.5, 1.0, 16},
+           {sampling(1.0, 0, 1.0, 0.0, count), 0.9, -0.5, -0.5, 32},
+           {sampling(0.8, 40, 0.95, 0.05, count), 1.3, 0.3, 0.3, 64},
+           {sampling(1.0, 0, 1.0, 0.0, count), 1.2, 0.2, 0.2, 1024}}) {
+    SamplingConfig config = base;
+    config.repeat_penalty = repeat;
+    config.frequency_penalty = frequency;
+    config.presence_penalty = presence;
+    config.penalty_last_n = last_n;
+    std::ostringstream name;
+    name << describe(config) << " repeat " << repeat << " frequency "
+         << frequency << " presence " << presence << " last_n " << last_n;
+    const std::string context = name.str();
+    Branch branch =
+        take(runtime.fork(kept, ForkOptions{StreamMode::Seed, seed++}), "fork");
+    SamplingStream stream = view_of(runtime, branch).sampling;
+    const SampleResult generated =
+        take(runtime.sample_and_advance(branch, config), "generate");
+    tally.check(generated.tokens.size() == count,
+                context + ": fewer than T tokens");
+    Branch replay = take(runtime.fork(kept), "fork replay");
+    Logits logits = prompt_logits;
+    Tokens history = prompt;
+    std::size_t changed = 0;
+    for (std::size_t step = 0; step < generated.tokens.size(); ++step) {
+      const TokenId token = generated.tokens[step];
+      const std::uint64_t r = draw_value(stream);
+      ++stream.draws;
+      const branchforge_test::PenalizedChoice choice =
+          branchforge_test::penalized_choice(logits, history, config, r);
+      tally.check(choice.ok && choice.token == token,
+                  context + " step " + std::to_string(step) +
+                      ": the kernel chooses " +
+                      (choice.ok ? std::to_string(choice.token)
+                                 : std::string("nothing")) +
+                      " on the penalized logits, the branch sampled " +
+                      std::to_string(token));
+      changed += choice.ok && choice.changed();
+      ++choices;
+      history.push_back(token);
+      logits = advance(runtime, replay, Tokens{token}, "replay");
+    }
+    tally.logits(logits, generated.logits, context + ": final logits");
+    tally.check(view_of(runtime, branch).attention_tokens == history,
+                context + ": history differs");
+    detail << "\n     " << context << ": the penalties changed the choice at "
+           << changed << "/" << generated.tokens.size() << " steps";
+    discard(runtime, branch);
+    discard(runtime, replay);
+  }
+  report("6 repetition penalties", tally,
+         std::to_string(choices) +
+             " choices re-checked with the kernel on independently "
+             "penalized logits" +
+             detail.str());
+}
+
 // --- Report-only measurements. -------------------------------------------
 
 std::string compare_line(const Logits& a, const Logits& b) {
@@ -924,6 +1005,9 @@ int main(int argc, char** argv) {
     run("3 async and cancellation", [&] { check_async(*runtime, *hooks, *kept); });
     run("4 top-k/top-p/min-p choices",
         [&] { check_filters(*runtime, *kept, prompt_logits); });
+    // Check 6 runs before check 5, which releases the kept prompt.
+    run("6 repetition penalties",
+        [&] { check_penalties(*runtime, *kept, prompt, prompt_logits); });
     run("5 engine_state_bytes", [&] {
       const std::uint64_t live = runtime->memory_stats().engine_state_bytes;
       kept.reset();
