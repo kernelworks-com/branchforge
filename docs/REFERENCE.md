@@ -196,8 +196,9 @@ Rules:
   bit for bit on the reference model in both storage modes, with and without
   a window, and on the llama.cpp backend with per-sequence caches. With
   repetition penalties the loop applies them to the returned logits over
-  the branch's history, and the same holds (checked on the reference model
-  and on a test backend).
+  the branch's history, and the same holds (checked on the reference model,
+  on a test backend, and on the llama.cpp backend with per-sequence caches
+  on the generated test model).
 - **All or nothing.** On any error the branch's position, state, sampling
   stream and the live `memory_stats()` figures are unchanged, and repeating
   the call gives the identical result. Tokens chosen before the failure are

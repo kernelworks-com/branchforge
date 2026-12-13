@@ -32,6 +32,7 @@
 #include "branchforge/llama_cpp.hpp"
 #include "llama_cpp_min_p.hpp"
 #include "llama_cpp_testing.hpp"
+#include "penalty_oracle.hpp"
 #include "sampler.hpp"
 #include "test_support.hpp"
 
@@ -2351,6 +2352,473 @@ void test_async_generation_runtime_destroyed() {
   }
 }
 
+// --- Repetition penalties. -------------------------------------------------
+//
+// The expectation for every penalized choice is computed by the test, not by
+// the runtime's generation code: the test keeps each branch's whole token
+// history itself (the tokens it advanced and the tokens the branch returned),
+// penalizes the logits the branch returned with tests/penalty_oracle.hpp,
+// and asks the sampling kernel for the choice with the branch's next draw.
+// On this backend the runtime reads the window from the backend's state view
+// (Backend::view), so these checks cover that path. A multi-token call is
+// compared as the generation tests above do: bit for bit with the
+// independently penalized one-token loop in the per-sequence cache, by
+// structure and first choice in the unified cache. Every one-token call is
+// checked exactly in both cache modes, since its logits are the branch's
+// stored boundary logits.
+
+// Choices checked against the independent expectation in the current cache
+// mode, and how many of them the penalties changed (the kernel's choice on
+// the unpenalized logits with the same draw differs).
+std::size_t g_penalty_choices = 0;
+std::size_t g_penalty_changed = 0;
+
+SamplingConfig penalized(double temperature,
+                         std::uint32_t max_tokens,
+                         double repeat,
+                         double frequency,
+                         double presence,
+                         std::uint32_t last_n) {
+  SamplingConfig result = sampling(temperature, 0, 1.0, max_tokens);
+  result.repeat_penalty = repeat;
+  result.frequency_penalty = frequency;
+  result.presence_penalty = presence;
+  result.penalty_last_n = last_n;
+  return result;
+}
+
+// The kernel's choice on `logits` penalized over `history` by the test's
+// own arithmetic. Counted in the totals above when `counted`.
+TokenId expected_choice(const Logits& logits,
+                        const Tokens& history,
+                        const SamplingConfig& config,
+                        std::uint64_t r,
+                        bool counted,
+                        const std::string& context) {
+  const branchforge_test::PenalizedChoice choice =
+      branchforge_test::penalized_choice(logits, history, config, r);
+  require(choice.ok, context + ": kernel rejected the logits");
+  if (counted) {
+    ++g_penalty_choices;
+    g_penalty_changed += choice.changed();
+  }
+  return choice.token;
+}
+
+// The greedy choice on unpenalized logits.
+TokenId greedy_token(const Logits& logits) {
+  TokenId token = 0;
+  require(sample_token(logits, sampling(0.0, 0, 1.0, 1), 0, token),
+          "kernel rejected the logits");
+  return token;
+}
+
+// The public one-token loop with the penalties applied by the test: logits
+// from advance(branch, {}), the expected choice over `history` (the branch's
+// whole history, kept by the caller) with the next draw of `stream`, then
+// advance(branch, {token}) unless it is a stop token.
+LoopResult penalized_loop(const Runtime& runtime,
+                          Branch& branch,
+                          Tokens history,
+                          SamplingStream stream,
+                          const SamplingConfig& config) {
+  LoopResult out;
+  AdvanceResult current =
+      take(runtime.advance(branch, Tokens{}), "penalized loop logits");
+  for (std::uint32_t step = 0; step < config.max_tokens; ++step) {
+    const std::uint64_t r = draw_value(stream);
+    ++stream.draws;
+    const TokenId token = expected_choice(current.logits, history, config, r,
+                                          false, "penalized loop");
+    if (std::find(config.stop_tokens.begin(), config.stop_tokens.end(),
+                  token) != config.stop_tokens.end()) {
+      out.result.stop_token = token;
+      break;
+    }
+    out.result.tokens.push_back(token);
+    history.push_back(token);
+    current = take(runtime.advance(branch, Tokens{token}), "penalized loop advance");
+  }
+  out.result.position = current.position;
+  out.result.logits = std::move(current.logits);
+  out.stream = stream;
+  return out;
+}
+
+// Generates `count` tokens on `branch` with one call per token and checks
+// every choice against the expectation over `history`, which is extended
+// with the chosen tokens. Returns the result of the last call.
+SampleResult one_token_calls(const Runtime& runtime,
+                             Branch& branch,
+                             Tokens& history,
+                             const SamplingConfig& config,
+                             std::uint32_t count,
+                             const std::string& context) {
+  SamplingConfig one = config;
+  one.max_tokens = 1;
+  SampleResult last;
+  for (std::uint32_t step = 0; step < count; ++step) {
+    const std::string where = context + " step " + std::to_string(step);
+    const Logits logits = boundary(runtime, branch, where);
+    const std::uint64_t r = draw_value(view_of(runtime, branch, where).sampling);
+    const TokenId expected = expected_choice(logits, history, one, r, true, where);
+    last = take(runtime.sample_and_advance(branch, one), where);
+    require(last.tokens == Tokens{expected},
+            where + ": token " +
+                (last.tokens.empty() ? std::string("(none)")
+                                     : std::to_string(last.tokens[0])) +
+                " is not the kernel's choice " + std::to_string(expected) +
+                " on the independently penalized logits");
+    history.push_back(expected);
+  }
+  return last;
+}
+
+// Penalized generations of 12 tokens from a 12-token prefix: every one-token
+// call is the kernel's choice on independently penalized logits; one call of
+// 12 tokens equals the 12 one-token calls and the independently penalized
+// public loop (per-sequence cache). Covers greedy decoding, repeat_penalty
+// below 1, negative frequency and presence penalties, top-k, top-p and
+// min-p, and windows larger and smaller than the history (a window of 8, 4
+// or 1 slides during the call). Ends with the control that the penalties
+// changed choices on this model.
+void test_penalties_match_independent_choices() {
+  g_penalty_choices = 0;
+  g_penalty_changed = 0;
+  const Tokens prefix = make_tokens(401, 12);
+  constexpr std::uint32_t kTokens = 12;
+  Runtime runtime = make_runtime(6, 256);
+  const Snapshot start = prefix_snapshot(runtime, prefix);
+  std::vector<SamplingConfig> configs{
+      penalized(0.0, kTokens, 1.3, 0.4, 0.3, 64),
+      penalized(1.0, kTokens, 0.8, -0.2, -0.3, 16),
+      penalized(0.8, kTokens, 1.5, 0.5, 0.5, 8),
+      penalized(0.0, kTokens, 1.0, 0.0, 2.0, 4),
+      penalized(1.2, kTokens, 2.0, 1.0, 0.0, 1)};
+  configs[2].top_k = 20;
+  configs[2].top_p = 0.9;
+  configs[2].min_p = 0.05;
+  configs[4].top_p = 0.95;
+  std::vector<std::size_t> changed(configs.size(), 0);
+  for (std::size_t index = 0; index < configs.size(); ++index) {
+    const SamplingConfig& config = configs[index];
+    const std::string context = "penalty config " + std::to_string(index);
+    Branch branch = take(runtime.fork(start, kClone), context + ": fork");
+    const SamplingStream first_stream = view_of(runtime, branch, context).sampling;
+    const std::size_t changed_before = g_penalty_changed;
+    Tokens history = prefix;
+    const SampleResult last =
+        one_token_calls(runtime, branch, history, config, kTokens, context);
+    changed[index] = g_penalty_changed - changed_before;
+    require_history(runtime, branch, history, context);
+    require(view_of(runtime, branch, context).sampling.draws ==
+                first_stream.draws + kTokens,
+            context + ": one draw per sampled token");
+    const Tokens chosen(history.begin() + static_cast<std::ptrdiff_t>(prefix.size()),
+                        history.end());
+
+    Branch whole = take(runtime.fork(start, kClone), context + ": whole");
+    const SampleResult generated =
+        take(runtime.sample_and_advance(whole, config), context + ": whole");
+    if (g_unified) {
+      // The first choice reads the stored logits; later ones need not
+      // reproduce the one-token calls.
+      require(generated.tokens.size() == kTokens &&
+                  generated.tokens.front() == chosen.front(),
+              context + ": one call of 12, first choice");
+      require_history(runtime, whole, concat({prefix, generated.tokens}),
+                      context + ": whole");
+      continue;
+    }
+    require(generated.tokens == chosen,
+            context + ": one call of 12 differs from 12 calls of 1");
+    require_same(last.logits, generated.logits, context + ": 12 calls of 1");
+    Branch oracle = take(runtime.fork(start, kClone), context + ": oracle");
+    require_same_generation(
+        runtime, generated, whole,
+        penalized_loop(runtime, oracle, prefix, first_stream, config), oracle,
+        context);
+  }
+
+  // Control: the penalties change the greedy generation as a whole, not
+  // only single choices.
+  if (!g_unified) {
+    SamplingConfig plain = configs[0];
+    plain.penalty_last_n = 0;
+    Branch with = take(runtime.fork(start, kClone), "control with penalties");
+    Branch without = take(runtime.fork(start, kClone), "control without");
+    require(take(runtime.sample_and_advance(with, configs[0]), "with").tokens !=
+                take(runtime.sample_and_advance(without, plain), "without").tokens,
+            "control: the penalties did not change the greedy generation");
+  }
+  std::cout << "penalties (" << (g_unified ? "unified" : "per-sequence")
+            << " cache): " << g_penalty_choices
+            << " one-token choices checked, the penalties changed "
+            << g_penalty_changed << "; per configuration:";
+  for (const std::size_t count : changed) {
+    std::cout << ' ' << count << '/' << kTokens;
+  }
+  std::cout << '\n';
+  require(changed[0] > 0,
+          "control: the penalties never changed a greedy choice");
+  require(g_penalty_changed * 4 >= g_penalty_choices,
+          "control: the penalties changed fewer than a quarter of the choices");
+}
+
+// The window, with greedy decoding and a presence penalty of 256, which
+// rules out every token in the window. A prefix is extended with its own
+// greedy choices until the greedy choice g is a token already in the
+// history; its last occurrence is d tokens from the end. On a kept snapshot
+// of that history (every token fed by advance):
+// - a fork with penalty_last_n d must avoid g, and one with d - 1 must
+//   choose g (only the last n tokens count), as must penalty_last_n 0 and a
+//   configuration whose penalties are all neutral;
+// - two siblings that each advance one different token: on the first
+//   sibling's logits the two histories give different choices, and each
+//   sibling gets the choice of its own history;
+// - with presence +256 or -256 over the last n tokens, every token of one
+//   16-token call is outside, or inside, the n tokens before it (n 3, where
+//   the window slides during the call, and n 64; both cache modes);
+// - generations with penalties that are off equal the unpenalized ones.
+void test_penalty_window() {
+  Runtime runtime = make_runtime(6, 256);
+  Tokens history = make_tokens(411, 10);
+  Snapshot kept;
+  Logits logits;
+  TokenId g = 0;
+  {
+    const Snapshot root = take(runtime.root_snapshot(), "window root");
+    Branch trunk = take(runtime.fork(root), "window trunk");
+    logits = advance(runtime, trunk, history, "window prefix");
+    bool found = false;
+    for (int step = 0; step < 30 && !found; ++step) {
+      g = greedy_token(logits);
+      found = std::find(history.begin(), history.end(), g) != history.end();
+      if (!found) {
+        history.push_back(g);
+        logits = advance(runtime, trunk, Tokens{g}, "window greedy");
+      }
+    }
+    require(found, "control: the greedy run never returned to a token of its history");
+    kept = keep(runtime, trunk);
+  }
+  const auto last = std::find(history.rbegin(), history.rend(), g);
+  const auto d = static_cast<std::uint32_t>(last - history.rbegin() + 1);
+  std::cout << "penalty window (" << (g_unified ? "unified" : "per-sequence")
+            << " cache): history of " << history.size()
+            << " tokens, greedy token " << g << " last at distance " << d
+            << " from the end\n";
+  const auto ban = [](std::uint32_t n) {
+    return penalized(0.0, 1, 1.0, 0.0, 256.0, n);
+  };
+  const auto one_choice = [&](const SamplingConfig& config, const std::string& context) {
+    Branch child = take(runtime.fork(kept, kClone), context);
+    const std::uint64_t r = draw_value(view_of(runtime, child, context).sampling);
+    const TokenId expected =
+        expected_choice(logits, history, config, r, true, context);
+    const SampleResult result = take(runtime.sample_and_advance(child, config), context);
+    require(result.tokens == Tokens{expected},
+            context + ": not the choice over the snapshot's history");
+    return expected;
+  };
+  require(one_choice(ban(d), "window of " + std::to_string(d)) != g,
+          "window: the inherited history did not rule out the repeated token");
+  require(one_choice(ban(d - 1), "window of " + std::to_string(d - 1)) == g,
+          "window: a token outside the last n counted");
+  require(one_choice(ban(0), "penalty_last_n 0") == g,
+          "window: penalty_last_n 0 changed the choice");
+  require(one_choice(penalized(0.0, 1, 1.0, 1e-12, -1e-12, 64), "neutral") == g,
+          "window: neutral penalties changed the choice");
+
+  // Siblings: A advances a (the first token not in the history), B advances
+  // b, A's best token outside the window. On A's logits, A's history rules
+  // out a and B's history rules out b.
+  TokenId a = 4;
+  while (std::find(history.begin(), history.end(), a) != history.end()) {
+    ++a;
+  }
+  const SamplingConfig wide = ban(64);
+  Branch sibling_a = take(runtime.fork(kept, kClone), "sibling a");
+  const Logits logits_a = advance(runtime, sibling_a, Tokens{a}, "sibling a");
+  const Tokens history_a = concat({history, Tokens{a}});
+  const TokenId b = expected_choice(logits_a, history_a, wide, 0, false, "sibling a");
+  require(b != a, "sibling a: its own token was not ruled out");
+  const Tokens history_b = concat({history, Tokens{b}});
+  require(expected_choice(logits_a, history_b, wide, 0, false, "sibling b on a") != b,
+          "control: the two histories give the same choice on the same logits");
+  Branch sibling_b = take(runtime.fork(kept, kClone), "sibling b");
+  const Logits logits_b = advance(runtime, sibling_b, Tokens{b}, "sibling b");
+  SamplingConfig wide_two = wide;
+  wide_two.max_tokens = 2;
+  for (auto [branch, sibling_logits, sibling_history, name] :
+       {std::tuple<Branch*, const Logits*, Tokens, std::string>{
+            &sibling_a, &logits_a, history_a, "sibling a"},
+        std::tuple<Branch*, const Logits*, Tokens, std::string>{
+            &sibling_b, &logits_b, history_b, "sibling b"}}) {
+    const TokenId first =
+        expected_choice(*sibling_logits, sibling_history, wide_two, 0, true, name);
+    const SampleResult result = take(runtime.sample_and_advance(*branch, wide_two), name);
+    require(!result.tokens.empty() && result.tokens.front() == first,
+            name + ": not the choice over its own history");
+    if (name == "sibling a") {
+      require(first == b, "sibling a: expected b");
+    }
+    require(std::find(sibling_history.begin(), sibling_history.end(),
+                      result.tokens.back()) == sibling_history.end() &&
+                result.tokens.back() != result.tokens.front(),
+            name + ": the second token repeats a token of the window");
+  }
+
+  // The window during one call. With greedy decoding and a presence penalty
+  // of +256 (or -256) over the last n tokens, every token of a 16-token call
+  // must be outside (or inside) the n tokens before it: with n 3 the window
+  // slides at every token, and with n 64 it holds the whole history and every
+  // token of the call. These properties do not depend on exact logits, so
+  // they are checked in both cache modes.
+  for (const auto& [presence, n] :
+       {std::pair<double, std::uint32_t>{256.0, 3},
+        std::pair<double, std::uint32_t>{-256.0, 3},
+        std::pair<double, std::uint32_t>{256.0, 64}}) {
+    const std::string name = "window during a call, presence " +
+                             std::to_string(static_cast<int>(presence)) +
+                             ", last " + std::to_string(n);
+    Branch branch = take(runtime.fork(kept, kClone), name);
+    const SampleResult result = take(
+        runtime.sample_and_advance(branch, penalized(0.0, 16, 1.0, 0.0, presence, n)),
+        name);
+    require(result.tokens.size() == 16, name + ": expected 16 tokens");
+    Tokens all = history;
+    for (const TokenId token : result.tokens) {
+      const auto window_start =
+          all.end() - static_cast<std::ptrdiff_t>(std::min<std::size_t>(n, all.size()));
+      const bool in_window = std::find(window_start, all.end(), token) != all.end();
+      require(in_window == (presence < 0),
+              name + ": token " + std::to_string(token) +
+                  (in_window ? " is" : " is not") + " one of the " +
+                  std::to_string(n) + " tokens before it");
+      all.push_back(token);
+    }
+  }
+
+  // Penalties that are off give exactly the unpenalized generation:
+  // penalty_last_n 0 with strong penalties, and neutral values with a window.
+  const SamplingConfig plain = sampling(0.8, 20, 0.9, 10);
+  SamplingConfig zero_window = plain;
+  zero_window.repeat_penalty = 3.0;
+  zero_window.presence_penalty = 5.0;
+  zero_window.frequency_penalty = 2.0;
+  zero_window.penalty_last_n = 0;
+  SamplingConfig neutral = plain;
+  neutral.frequency_penalty = 1e-12;
+  neutral.presence_penalty = -1e-12;
+  neutral.penalty_last_n = 1U << 20;
+  Branch reference = take(runtime.fork(kept, kClone), "plain");
+  const SampleResult expected = take(runtime.sample_and_advance(reference, plain), "plain");
+  for (const auto& [off, name] :
+       {std::pair<SamplingConfig, std::string>{zero_window, "penalty_last_n 0"},
+        std::pair<SamplingConfig, std::string>{neutral, "neutral penalties"}}) {
+    Branch branch = take(runtime.fork(kept, kClone), name);
+    Tokens own = history;
+    one_token_calls(runtime, branch, own, off, 1, name + ": one token");
+    require(own.back() == expected.tokens.front(),
+            name + ": first choice differs from the unpenalized one");
+    if (g_unified) {
+      continue;
+    }
+    Branch whole = take(runtime.fork(kept, kClone), name + ": whole");
+    require(same_sample(take(runtime.sample_and_advance(whole, off), name), expected),
+            name + ": not bit-identical to the unpenalized generation");
+  }
+}
+
+// sample_and_advance_async with penalties equals the synchronous call; a
+// cancel before start or after 1 or 3 of 6 tokens leaves the branch, its
+// stream, its logits and memory_stats unchanged, and a retry gives the
+// straight run. The straight run itself is checked against the
+// independently penalized loop (per-sequence cache) or its first choice
+// (unified cache).
+void test_penalties_async_and_cancel() {
+  StallGuard guard;
+  const Tokens prefix = make_tokens(421, 12);
+  constexpr std::uint32_t kTokens = 6;
+  auto hooks = std::make_shared<TestHooks>();
+  Runtime runtime = make_hooked_runtime(hooks, 4);
+  {
+    const Snapshot start = prefix_snapshot(runtime, prefix);
+    SamplingConfig config = penalized(0.8, kTokens, 1.4, 0.3, 0.6, 8);
+    config.top_k = 30;
+    guard.step("penalized async: straight run");
+    Branch straight = take(runtime.fork(start, kClone), "straight");
+    const StateView start_view = view_of(runtime, straight, "straight");
+    const Logits at_start = boundary(runtime, straight, "straight");
+    const SampleResult expected =
+        take(runtime.sample_and_advance(straight, config), "straight");
+    const StateView expected_view = view_of(runtime, straight, "straight");
+    take(runtime.discard_or_keep(straight, BranchDecision::Discard), "discard");
+    require(expected.tokens.size() == kTokens, "straight: expected 6 tokens");
+    if (g_unified) {
+      require(expected.tokens.front() ==
+                  expected_choice(at_start, prefix, config,
+                                  draw_value(start_view.sampling), false,
+                                  "straight"),
+              "straight: first token is not the independent choice");
+    } else {
+      Branch oracle = take(runtime.fork(start, kClone), "oracle");
+      require(penalized_loop(runtime, oracle, prefix, start_view.sampling, config)
+                      .result.tokens == expected.tokens,
+              "straight: differs from the independently penalized loop");
+      take(runtime.discard_or_keep(oracle, BranchDecision::Discard), "discard");
+    }
+
+    Branch async = take(runtime.fork(start, kClone), "async");
+    branchforge::SampleOperation operation =
+        take(runtime.sample_and_advance_async(async, config), "async");
+    require_generation_like(runtime, take(operation.wait(), "async wait"), async,
+                            expected, expected_view, prefix, start_view,
+                            "penalized async");
+    if (g_unified) {
+      require(view_of(runtime, async, "async").attention_tokens.at(prefix.size()) ==
+                  expected.tokens.front(),
+              "penalized async: first token");
+    }
+    take(runtime.discard_or_keep(async, BranchDecision::Discard), "discard");
+
+    for (const std::size_t after : {std::size_t{0}, std::size_t{1}, std::size_t{3}}) {
+      const std::string context =
+          "penalized async cancel " +
+          (after == 0 ? std::string("before start")
+                      : "after " + std::to_string(after) + " tokens");
+      guard.step(context);
+      Branch branch = take(runtime.fork(start, kClone), context);
+      const StateView before = view_of(runtime, branch, context);
+      const MemoryStats stats_before = runtime.memory_stats();
+      if (after == 0) {
+        hooks->pause_next_async_before_start();
+      } else {
+        hooks->pause_next_async_after_tokens(after);
+      }
+      branchforge::SampleOperation cancelled =
+          take(runtime.sample_and_advance_async(branch, config), context);
+      hooks->wait_until_async_paused();
+      cancelled.cancel();
+      require_error(cancelled.wait(), ErrorCode::Cancelled, context);
+      require(same_view(view_of(runtime, branch, context), before),
+              context + ": view or stream changed");
+      require_same(boundary(runtime, branch, context), at_start,
+                   context + ": boundary logits changed");
+      require(same_stats(runtime.memory_stats(), stats_before),
+              context + ": memory_stats changed");
+      const SampleResult retry =
+          take(runtime.sample_and_advance(branch, config), context + ": retry");
+      require_generation_like(runtime, retry, branch, expected, expected_view,
+                              prefix, start_view, context + ": retry");
+      take(runtime.discard_or_keep(branch, BranchDecision::Discard), "discard");
+    }
+  }
+  guard.step("penalized async: sequences");
+  require_all_sequences_free(runtime, 4, "after cancelled penalized generations");
+}
+
 int main(int argc, char** argv) {
   const char* const usage =
       "usage: branchforge_llama_cpp_tests <model.gguf> "
@@ -2458,6 +2926,9 @@ int main(int argc, char** argv) {
       test_async_generation_cancel();
       test_async_generation_holds_the_engine_lock();
       test_async_generation_runtime_destroyed();
+      test_penalties_match_independent_choices();
+      test_penalty_window();
+      test_penalties_async_and_cancel();
     } catch (const std::exception& exception) {
       std::cerr << "branchforge_llama_cpp_tests (" << mode
                 << "): " << exception.what() << '\n';
